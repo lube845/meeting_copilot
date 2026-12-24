@@ -1,11 +1,12 @@
 """
 转写路由 - 返回 Markdown 与分段（需登录）
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from backend.core.database import get_db
+from backend.core.access import load_visible_meeting
 from backend.models.meeting import Meeting
 from backend.schemas.meeting import MeetingTranscriptResponse, TranscriptSegmentItem
 from backend.api.auth import get_current_user
@@ -14,10 +15,15 @@ router = APIRouter(prefix="/meetings", tags=["transcript"], dependencies=[Depend
 
 
 @router.get("/{meeting_id}/transcript", response_model=MeetingTranscriptResponse)
-async def get_transcript(meeting_id: int, db: AsyncSession = Depends(get_db)):
-    m = await db.get(Meeting, meeting_id, options=[selectinload(Meeting.segments)])
-    if not m:
-        raise HTTPException(status_code=404, detail="会议不存在")
+async def get_transcript(
+    meeting_id: int,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    # 会议不可见（不存在或非本人创建）统一 404
+    m = await load_visible_meeting(
+        db, meeting_id, user_info, options=[selectinload(Meeting.segments)]
+    )
 
     segments = [
         TranscriptSegmentItem(

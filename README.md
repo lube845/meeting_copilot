@@ -108,12 +108,29 @@ ASR_API_KEY=xxx          # 可选，会作为 Bearer Token 发送
 
 | 功能 | 权限 |
 | --- | --- |
-| 会议上传 / 转写 / 生成纪要 / 导出 Word | 登录用户 |
+| 会议上传 / 转写 / 生成纪要 / 导出 Word | 登录用户（**只能操作自己创建的会议**） |
 | 查看系统设置、查看模板列表 | 登录用户 |
+| **查看所有人的会议数据**、按归属人筛选 | **仅管理员** |
 | **修改** LLM / ASR 配置、**修改**全局会议纪要模板、测试连接 | **仅管理员** |
 | 审计日志查询 / 导出 | **仅管理员** |
 
-默认管理员由 `DEFAULT_ADMIN_USER` / `DEFAULT_ADMIN_PASSWORD` 首次启动自动创建，并强制首次登录改密。
+### 会议数据隔离
+
+每条会议记录带一个归属账号（`meetings.owner_loginid`，即创建人的 loginid）：
+
+- **普通用户**：列表只返回自己的会议；查看 / 删除 / 转写 / 生成纪要 / 播放 / 导出 Word
+  也只对自己的会议生效。访问别人的会议一律返回 **404「会议不存在」**（不返回 403，
+  避免通过状态码探测他人数据是否存在）
+- **管理员**：不受限制，可查看所有人的会议；会议列表页还会显示「归属人」列，
+  并提供按归属人筛选的下拉框（后端 `GET /meetings/owners`）
+
+其他细节：
+
+- MD5 去重只在**同一归属账号内**生效 —— 不会把别人的会议记录复用给当前用户
+- 升级到本版本时，老库里已有的会议没有归属信息，会统一回填给 `.env` 里配置的
+  默认管理员账号（管理员可见，普通用户不会误看到历史数据）
+
+默认管理员由 `DEFAULT_ADMIN_USER` / `DEFAULT_ADMIN_PASSWORD` 首次启动自动创建。
 需要把**已有账号**（含 OA 账号）提升为管理员：
 
 ```sql
@@ -131,14 +148,14 @@ UPDATE users SET is_admin = 1 WHERE loginid = 'your_account';
 
 | 时机 | 行为 |
 | --- | --- |
-| 首次启动（users 表为空） | 自动创建管理员，并标记「首次登录强制改密」 |
+| 首次启动（users 表为空） | 自动创建管理员 |
 | 之后每次启动 | 库里的密码与 `.env` 不一致时，**按 `.env` 重置**，并打一条 WARNING 日志 |
 
 所以运维改密码的流程是：**改 `docker/.env` 的 `DEFAULT_ADMIN_PASSWORD` → 重启后端** → 立即生效。
 
-> ⚠️ 因为 `.env` 是权威来源，**管理员在界面上「修改密码」的结果会在下次重启时被 `.env` 覆盖**。
+> 系统不提供界面上的「修改密码」入口（本地账号密码由 `.env` 统一管理，OA 账号密码由 OA 侧维护），
 > 这是「凭据统一由部署配置管理」的刻意设计（避免密码只存在于数据库、无法审计与轮换）。
-> 如果希望管理员自己掌握密码、且不被重启覆盖，请改用 OA 登录 —— OA 用户不走这条同步逻辑。
+> 如果希望用户自己掌握密码、且不被重启覆盖，请改用 OA 登录 —— OA 用户不走这条同步逻辑。
 
 ```sql
 -- 把某个 OA 用户提权为管理员（OA 登录不会覆盖这个设置）
@@ -166,13 +183,28 @@ OA_TIMEOUT=10
 
 - OA 只负责**认证 + 提供员工信息**，账号的本地建档与 `is_admin` 权限仍由本地 `users` 表管理，
   权限模型只有一处真相
-- OA 用户**不存密码**（`password_hash` 为空），也不允许在本地改密（提示去 OA 改）
+- OA 用户**不存密码**（`password_hash` 为空），密码由 OA 侧维护
 - OA 用户默认 `is_admin=0`；需要提权时由管理员在库里改（见上方 SQL），
   **OA 再次登录不会覆盖手动设置的 `is_admin`**
 - `OA_BASE_URL` 留空 = 完全关闭 OA 登录，此时只有本地账号能登录
 
 > 迁移已有账号：OA 首次登录会自动建档，但 `is_admin` 不会自动继承。若老系统里有管理员，
 > 需要用上面的 SQL 逐个提权。
+
+#### 与 VoxAudit 的对齐说明
+
+本项目的 OA 登录（`backend/oa_auth.py`）是对齐 VoxAudit 同名模块移植的，两边的
+接口地址、请求 payload、成功判定、员工字段映射完全一致，只把同步 `requests` 换成了
+`httpx.AsyncClient`。
+
+> VoxAudit 的 `.env` 里还有 `OA_SECRET_KEY` / `OA_API_IDENTIFIER` /
+> `OA_TOKEN_EXPIRE_MINUTES` / `OA_TIME_OFFSET_SECONDS` 四个配置项，**本项目不需要**。
+> 它们属于 VoxAudit 早期一套 OA 免登录(SSO)方案（`SHA1(secret_key + loginid + stamp)`
+> 校验跳转链接 + `MD5(api_identifier + ts)` 生成 API token + RSA 加密工号密码）的残留：
+> 那套代码的 `oa_sso_login` 从未挂到任何 API 路由，随后整个文件被删除又重写，
+> 只剩配置骨架和几个未使用的 import。两边当前都**没有** SSO 登录入口，
+> 所以 VoxAudit 那边填不填 `OA_SECRET_KEY` 对登录行为没有任何影响。
+
 
 
 ## 国内镜像加速（已默认开启）
@@ -209,8 +241,9 @@ docker build \
 
 前端容器以**非 root 用户**（nginx，uid 101）运行。nginx 的 pid 文件与各类临时目录通过
 `docker/nginx-main.conf` 放到 `/tmp`（官方镜像里这些路径是 root 属主的 `/run` 与
-`/var/cache/nginx`，非 root 跑不起来）。宿主机暴露端口由 `FRONTEND_EXTERNAL_PORT` 决定，
-容器内部仍监听 80。
+`/var/cache/nginx`，非 root 跑不起来）。为适配非 root 运行，容器内 Nginx 监听
+非特权端口 **8080**；宿主机暴露端口由 `FRONTEND_EXTERNAL_PORT` 决定（默认 `8888`，
+映射到容器 `8080`）。
 
 ## 功能模块
 

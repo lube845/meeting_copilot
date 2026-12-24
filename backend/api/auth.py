@@ -19,7 +19,7 @@ from loguru import logger
 from backend.core.config import settings
 from backend.core.database import get_db
 from backend.core.datetime_utils import get_current_time
-from backend.core.security import hash_password, verify_password
+from backend.core.security import verify_password
 from backend.core.auth_token import sign as sign_token, verify as verify_token
 from backend.models.user import User
 from backend.oa_auth import oa_enabled, oa_login_with_password
@@ -41,7 +41,6 @@ class UserInfo(BaseModel):
     部门: Optional[str] = None
     岗位: Optional[str] = None
     is_admin: bool = False
-    must_change_password: bool = False
     auth_source: str = "local"   # local / oa，用于审计角色识别
 
 
@@ -50,16 +49,6 @@ class LoginResponse(BaseModel):
     message: str
     token: Optional[str] = None  # HMAC 签名后的会话令牌（前端存到 localStorage）
     user_info: Optional[UserInfo] = None
-
-
-class ChangePasswordRequest(BaseModel):
-    old_password: str
-    new_password: str
-
-
-class ChangePasswordResponse(BaseModel):
-    success: bool
-    message: str
 
 
 # ============ 当前用户依赖 ============
@@ -110,6 +99,7 @@ def _issue_token(user: User) -> str:
     login_time = time.time()
     payload = {
         "loginid": user.loginid,
+        "name": user.name or user.loginid,
         "is_admin": bool(user.is_admin),
         "auth_source": user.auth_source or "local",
         "login_time": login_time,
@@ -152,7 +142,6 @@ async def login(
             部门=user.department or "",
             岗位=user.job_title or ("管理员" if user.is_admin else "用户"),
             is_admin=user.is_admin,
-            must_change_password=bool(user.must_change_password),
             auth_source=user.auth_source or "local",
         )
 
@@ -203,7 +192,6 @@ async def login(
             job_title=oa_info.get("岗位") or "",
             auth_source="oa",
             is_admin=False,
-            must_change_password=False,
         )
         db.add(user)
         logger.info(f"OA 用户首次登录，已在本地建档：{user.loginid}")
@@ -222,7 +210,6 @@ async def login(
         部门=user.department or "",
         岗位=user.job_title or "用户",
         is_admin=bool(user.is_admin),
-        must_change_password=False,
         auth_source="oa",
     )
 
@@ -259,67 +246,3 @@ async def logout(
 async def get_me(user_info: dict = Depends(get_current_user)):
     """返回当前登录用户信息"""
     return {"success": True, "user_info": user_info}
-
-
-@router.post("/change-password", response_model=ChangePasswordResponse)
-async def change_password(
-    body: ChangePasswordRequest,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    user_info: dict = Depends(get_current_user_required),
-):
-    """改密：需提供旧密码（仅本地账号；OA 账号密码由 OA 侧维护）"""
-    loginid = user_info.get("loginid")
-    if not loginid:
-        raise HTTPException(status_code=401, detail="未登录")
-
-    result = await db.execute(select(User).where(User.loginid == loginid))
-    user = result.scalar_one_or_none()
-    if user is None:
-        raise HTTPException(status_code=404, detail="账号不存在")
-
-    if (user.auth_source or "local") == "oa":
-        await record_action(
-            actor=user_info, action="auth.change_password",
-            target_type="auth", target_id=loginid,
-            request=request, result="fail",
-            detail={"reason": "OA 账号不支持本地改密"},
-        )
-        return ChangePasswordResponse(
-            success=False, message="OA 账号请在 OA 系统修改密码"
-        )
-
-    if not body.new_password or len(body.new_password) < 6:
-        await record_action(
-            actor=user_info, action="auth.change_password",
-            target_type="auth", target_id=loginid,
-            request=request, result="fail",
-            detail={"reason": "新密码长度不足 6 位"},
-        )
-        return ChangePasswordResponse(success=False, message="新密码长度至少 6 位")
-
-    if not verify_password(body.old_password, user.salt, user.password_hash):
-        await record_action(
-            actor=user_info, action="auth.change_password",
-            target_type="auth", target_id=loginid,
-            request=request, result="fail",
-            detail={"reason": "旧密码错误"},
-        )
-        return ChangePasswordResponse(success=False, message="旧密码错误")
-
-    forced = bool(user.must_change_password)
-    salt_hex, hash_hex = hash_password(body.new_password)
-    user.salt = salt_hex
-    user.password_hash = hash_hex
-    user.must_change_password = False  # 强制改密完成
-    await db.commit()
-
-    await record_action(
-        actor=user_info, action="auth.change_password",
-        target_type="auth", target_id=loginid,
-        request=request,
-        detail={"forced": forced},
-    )
-
-    logger.info(f"改密成功：{loginid}")
-    return ChangePasswordResponse(success=True, message="密码已修改")

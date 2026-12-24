@@ -3,11 +3,17 @@
 """
 import json
 import logging
+import os
+import tempfile
+import threading
 from pathlib import Path
 
 from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+# 同一进程内多个请求/线程读写模板文件时串行化，避免覆盖与读到半截文件
+_TEMPLATES_LOCK = threading.RLock()
 
 
 # 内联默认模板（当配置文件缺失时使用）
@@ -54,8 +60,11 @@ DEFAULT_TEMPLATES = {
 
 
 def _resolve_path() -> Path:
-    """解析模板文件路径：绝对路径直接用；相对路径先在 cwd 找，再到项目根找"""
-    template_path = Path(settings.MEETING_TEMPLATES_PATH)
+    """解析模板文件路径：环境变量优先（便于 Docker 卷持久化）；绝对路径直接用；
+    相对路径先在 cwd 找，再到项目根找
+    """
+    raw_path = os.environ.get("MEETING_TEMPLATES_PATH") or settings.MEETING_TEMPLATES_PATH
+    template_path = Path(raw_path)
     if template_path.is_absolute():
         return template_path
     if template_path.exists():
@@ -64,19 +73,23 @@ def _resolve_path() -> Path:
 
 
 def load_templates() -> dict:
-    """从配置文件加载会议纪要模板（失败则回退到内联默认）"""
-    try:
-        full_path = _resolve_path()
-        if full_path.exists():
-            with open(full_path, "r", encoding="utf-8") as f:
-                templates = json.load(f)
-                if isinstance(templates, dict) and templates:
-                    logger.info(f"已加载会议纪要模板: {full_path} ({len(templates)} 个)")
-                    return templates
-    except Exception as e:
-        logger.warning(f"加载模板失败: {e}, 使用默认模板")
+    """从配置文件加载会议纪要模板（失败则回退到内联默认）
 
-    return DEFAULT_TEMPLATES
+    始终返回副本，绝不把 DEFAULT_TEMPLATES 全局字典引用泄露给调用方。
+    """
+    with _TEMPLATES_LOCK:
+        try:
+            full_path = _resolve_path()
+            if full_path.exists():
+                with open(full_path, "r", encoding="utf-8") as f:
+                    templates = json.load(f)
+                    if isinstance(templates, dict) and templates:
+                        logger.info(f"已加载会议纪要模板: {full_path} ({len(templates)} 个)")
+                        return dict(templates)
+        except Exception as e:
+            logger.warning(f"加载模板失败: {e}, 使用默认模板")
+
+        return dict(DEFAULT_TEMPLATES)
 
 
 def get_template_keys() -> list[str]:
@@ -85,35 +98,51 @@ def get_template_keys() -> list[str]:
 
 
 def save_templates(templates: dict) -> bool:
-    """把模板字典写回配置文件（按 JSON 格式，可读性好）"""
-    try:
-        full_path = _resolve_path()
-        # 确保父目录存在
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(full_path, "w", encoding="utf-8") as f:
-            json.dump(templates, f, ensure_ascii=False, indent=2)
-        logger.info(f"已保存模板到 {full_path} ({len(templates)} 个)")
-        return True
-    except Exception as e:
-        logger.error(f"保存模板失败: {e}")
-        raise
+    """把模板字典原子写回配置文件（同目录临时文件 + os.replace）"""
+    with _TEMPLATES_LOCK:
+        try:
+            full_path = _resolve_path()
+            # 确保父目录存在
+            full_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{full_path.name}.", suffix=".tmp", dir=str(full_path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(templates, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, full_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            logger.info(f"已保存模板到 {full_path} ({len(templates)} 个)")
+            return True
+        except Exception as e:
+            logger.error(f"保存模板失败: {e}")
+            raise
 
 
 def upsert_template(key: str, content: str) -> dict:
     """新增或更新一个模板；返回最新的模板字典"""
-    templates = load_templates()
-    if not key or not key.strip():
-        raise ValueError("模板名称不能为空")
-    templates[key] = content
-    save_templates(templates)
-    return templates
+    with _TEMPLATES_LOCK:
+        templates = load_templates()
+        if not key or not key.strip():
+            raise ValueError("模板名称不能为空")
+        templates[key] = content
+        save_templates(templates)
+        return templates
 
 
 def delete_template(key: str) -> dict:
     """删除一个模板；返回最新的模板字典"""
-    templates = load_templates()
-    if key not in templates:
-        raise KeyError(f"模板 '{key}' 不存在")
-    del templates[key]
-    save_templates(templates)
-    return templates
+    with _TEMPLATES_LOCK:
+        templates = load_templates()
+        if key not in templates:
+            raise KeyError(f"模板 '{key}' 不存在")
+        del templates[key]
+        save_templates(templates)
+        return templates

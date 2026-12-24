@@ -13,6 +13,7 @@ allow_private=True 用于本项目常态：LLM / ASR 通常部署在 docker 网�
 宿主机 LAN(192.168.x)、host.docker.internal，或与后端同机(127.0.0.1)。
 allow_private=False 则完全禁止所有内网地址。
 """
+import asyncio
 import ipaddress
 import socket
 from urllib.parse import urlparse
@@ -50,6 +51,10 @@ def _ip_is_blocked(ip_str: str, allow_private: bool) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True  # 解析不出来按不安全处理
+    # IPv4-mapped IPv6（如 ::ffff:169.254.169.254）必须先还原成 IPv4 再匹配网段，
+    # 否则会绕过 IPv4 的链路本地 / 内网黑名单。
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
     if any(ip in net for net in _ALWAYS_BLOCKED):
         return True
     if not allow_private and any(ip in net for net in _PRIVATE_NETS):
@@ -93,3 +98,8 @@ def assert_safe_http_url(url: str, allow_private: bool = False) -> None:
     for addr in addresses:
         if _ip_is_blocked(addr, allow_private):
             raise UnsafeURLError(f"URL 指向禁止访问的地址: {addr}")
+
+
+async def assert_safe_http_url_async(url: str, allow_private: bool = False) -> None:
+    """异步版 URL 安全校验：把同步 DNS 解析放到线程池，避免阻塞事件循环"""
+    await asyncio.to_thread(assert_safe_http_url, url, allow_private)

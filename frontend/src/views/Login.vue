@@ -90,10 +90,18 @@ const handleLogin = async () => {
     }
     setAuthSession(res.token, res.user_info)
     ElMessage.success(res.message || '登录成功')
-    const redirect = route.query.redirect || '/home'
+    const rawRedirect = route.query.redirect
+    const redirect = (
+      typeof rawRedirect === 'string' &&
+      rawRedirect.startsWith('/') &&
+      !rawRedirect.startsWith('//') &&
+      rawRedirect !== '/login'
+    ) ? rawRedirect : '/home'
     router.push(redirect)
   } catch (error) {
-    ElMessage.error(error?.response?.data?.detail || error.message || '登录失败')
+    if (!error?._mcToastShown) {
+      ElMessage.error(error?.response?.data?.detail || error.message || '登录失败')
+    }
   } finally {
     loading.value = false
   }
@@ -107,13 +115,12 @@ const handleLogin = async () => {
   align-items: center;
   justify-content: center;
   min-height: 100vh;
-  background: var(--mc-paper);
-  /* 编辑风发丝网格 */
-  background-image:
-    linear-gradient(var(--mc-hairline) 1px, transparent 1px),
-    linear-gradient(90deg, var(--mc-hairline) 1px, transparent 1px);
-  background-size: 56px 56px;
-  background-position: center;
+  background-color: var(--mc-paper);
+  /* 贵州银行品牌背景图（左侧留白给登录卡片，右侧是行标与吉祥物） */
+  background-image: url('../assets/login_background.jpg');
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
   position: relative;
 }
 
@@ -121,8 +128,22 @@ const handleLogin = async () => {
   content: '';
   position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse 70% 60% at 50% 45%, var(--mc-paper) 30%, transparent 75%);
+  /* 仅在卡片周围提亮一层，保证表单可读；其余区域保留品牌图原貌 */
+  background: radial-gradient(
+    ellipse 38% 46% at 50% 48%,
+    rgba(255, 255, 255, 0.55),
+    rgba(255, 255, 255, 0) 75%
+  );
   pointer-events: none;
+}
+
+/* 背景图是 16:9 横图。视口比例明显窄于 3:2 时，cover 会在左右各裁掉约 8%，
+   把左上角的行标和右侧的吉祥物切掉；此时改为整图缩放（contain），
+   留白处由 --mc-paper 填充，保证品牌元素完整。 */
+@media (max-aspect-ratio: 3/2) {
+  .login-container {
+    background-size: contain;
+  }
 }
 
 .login-box {
@@ -132,7 +153,7 @@ const handleLogin = async () => {
   background: #fff;
   border: 1px solid var(--mc-hairline);
   border-radius: var(--mc-radius-md);
-  box-shadow: 0 2px 6px rgba(33, 29, 24, 0.05), 0 16px 48px rgba(33, 29, 24, 0.07);
+  box-shadow: 0 2px 6px rgba(33, 29, 24, 0.06), 0 16px 48px rgba(33, 29, 24, 0.12);
 }
 
 .login-box::before {

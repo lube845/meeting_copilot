@@ -27,6 +27,22 @@
         </el-input>
 
         <el-select
+          v-if="isAdmin"
+          v-model="filters.owner"
+          placeholder="归属人筛选"
+          clearable
+          style="width: 160px;"
+          @change="handleSearch"
+        >
+          <el-option
+            v-for="o in owners"
+            :key="o.loginid"
+            :label="`${o.name}（${o.count}）`"
+            :value="o.loginid"
+          />
+        </el-select>
+
+        <el-select
           v-model="filters.status"
           placeholder="状态筛选"
           clearable
@@ -68,6 +84,7 @@
       <el-table :data="list" stripe v-loading="loading" style="margin-top: 16px;">
         <el-table-column prop="id" label="ID" width="60" />
         <el-table-column prop="file_name" label="文件名" show-overflow-tooltip min-width="180" />
+        <el-table-column v-if="isAdmin" prop="owner_loginid" label="归属人" width="130" show-overflow-tooltip />
         <el-table-column label="会议主题" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">
             {{ row.meeting_topic || '—' }}
@@ -145,12 +162,13 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { Plus, Search, RefreshCw } from 'lucide-vue-next'
 import { ElMessage } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
 import { downloadFile } from '@/utils/docx'
+import { getUserInfo } from '@/utils/auth'
 import Upload from '@/views/Upload.vue'
 import api from '@/api'
 
@@ -158,9 +176,14 @@ const router = useRouter()
 const loading = ref(false)
 const list = ref([])
 
+// 管理员能看到所有人的会议，普通用户只看到自己的
+const isAdmin = computed(() => !!getUserInfo()?.is_admin)
+const owners = ref([])
+
 const filters = reactive({
   keyword: '',
   status: '',
+  owner: '',
   dateRange: [],  // [date_from, date_to]
 })
 
@@ -208,14 +231,12 @@ const pagination = reactive({
 
 const uploadDialogVisible = ref(false)
 const uploadRef = ref(null)
-let lastUploadedMeeting = null
 
 function openUploadDialog() {
   uploadDialogVisible.value = true
 }
 
 async function handleUploadCompleted(meeting) {
-  lastUploadedMeeting = meeting
   // 关闭弹窗并刷新列表
   uploadDialogVisible.value = false
   await loadData()
@@ -264,6 +285,7 @@ async function loadData() {
     }
     if (filters.keyword) params.keyword = filters.keyword
     if (filters.status) params.status_filter = filters.status
+    if (filters.owner) params.owner = filters.owner
     if (filters.dateRange && filters.dateRange.length === 2) {
       params.date_from = filters.dateRange[0]
       params.date_to = filters.dateRange[1]
@@ -287,6 +309,7 @@ function handleSearch() {
 function handleReset() {
   filters.keyword = ''
   filters.status = ''
+  filters.owner = ''
   filters.dateRange = []
   pagination.page = 1
   loadData()
@@ -298,7 +321,7 @@ async function handleDelete(row) {
     ElMessage.success('已删除')
     loadData()
   } catch (e) {
-    ElMessage.error('删除失败')
+    if (!e?._mcToastShown) ElMessage.error('删除失败')
   }
 }
 
@@ -308,12 +331,23 @@ async function handleDownload(row) {
     const baseName = (row.file_name || `meeting_${row.id}`).replace(/\.[^.]+$/, '')
     downloadFile(blob, `会议纪要_${baseName}.docx`)
   } catch (e) {
-    ElMessage.error('下载失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('下载失败：' + (e?.response?.data?.detail || e.message))
+    }
   }
 }
 
-onMounted(() => {
-  loadData()
+onMounted(async () => {
+  await loadData()
+  // 管理员可按归属人筛选
+  if (isAdmin.value) {
+    try {
+      const res = await api.meeting.owners()
+      owners.value = res.items || []
+    } catch (e) {
+      console.error('加载归属人列表失败', e)
+    }
+  }
 })
 </script>
 

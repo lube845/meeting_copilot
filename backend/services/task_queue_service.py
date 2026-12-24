@@ -39,16 +39,13 @@ from backend.services.template_service import load_templates
 from backend.services.audit_service import record_action
 
 
-# ——— worker 实例标识 ———
-def _make_instance_id() -> str:
-    return f"{socket.gethostname()}-{os.getpid()}"
+# ——— worker 实例标识（同一进程内按 worker 名区分）———
+def _make_instance_id(name: str) -> str:
+    return f"{socket.gethostname()}-{os.getpid()}-{name}"
 
-
-_INSTANCE_ID = _make_instance_id()
 
 # ——— 生命周期信号（lifespan 控制 worker 退出）——
 _shutdown_event: Optional[asyncio.Event] = None
-_worker_task: Optional[asyncio.Task] = None
 
 
 def install_shutdown_event(event: asyncio.Event) -> None:
@@ -71,8 +68,13 @@ async def enqueue(
     type: TaskType,
     meeting_id: int,
     max_attempts: int = 3,
+    commit: bool = True,
 ) -> TaskQueue:
-    """创建一条 PENDING 任务，立即返回。worker_loop 会自动认领"""
+    """创建一条 PENDING 任务，立即返回。worker_loop 会自动认领
+
+    commit=False 时只 flush 不提交，便于调用方把业务状态更新与入队放在
+    同一个事务里原子提交（由调用方负责 commit/rollback）。
+    """
     task = TaskQueue(
         type=type,
         meeting_id=meeting_id,
@@ -84,8 +86,11 @@ async def enqueue(
         next_run_at=get_current_time(),
     )
     db.add(task)
-    await db.commit()
-    await db.refresh(task)
+    if commit:
+        await db.commit()
+        await db.refresh(task)
+    else:
+        await db.flush()
     logger.info(f"task_queue enqueue: id={task.id} type={type.value} meeting_id={meeting_id}")
     return task
 
@@ -103,19 +108,23 @@ async def get_latest_for_meeting(db: AsyncSession, meeting_id: int) -> TaskQueue
 
 # ——— worker 主循环 ———
 
-async def worker_loop() -> None:
-    """lifespan 启动的常驻协程：每秒扫一次、认领一条任务执行
+async def worker_loop(task_types: tuple[TaskType, ...], name: str = "worker") -> None:
+    """按任务类型过滤的常驻 worker：每秒扫一次、认领一条任务执行
 
-    退出条件：_shutdown_event 被 set（lifespan 退出时设置）"""
-    global _worker_task
-    _worker_task = asyncio.current_task()
-    logger.info(f"task_queue_worker started: instance={_INSTANCE_ID}")
+    lifespan 会分别启动「转写 worker」和「纪要 worker」，避免长 LLM 任务
+    把其他会议的转写全部堵在队列里。
+
+    退出条件：_shutdown_event 被 set（lifespan 退出时设置）
+    """
+    instance_id = _make_instance_id(name)
+    type_names = [t.value for t in task_types]
+    logger.info(f"task_queue_worker started: instance={instance_id} types={type_names}")
 
     assert _shutdown_event is not None, "worker_loop 启动前必须 install_shutdown_event"
 
     while not _shutdown_event.is_set():
         try:
-            claimed = await _try_claim_one()
+            claimed = await _try_claim_one(task_types, instance_id)
             if claimed:
                 await _dispatch(claimed)
             else:
@@ -137,13 +146,16 @@ async def worker_loop() -> None:
     logger.info("task_queue_worker stopped")
 
 
-async def _try_claim_one() -> TaskQueue | None:
+async def _try_claim_one(
+    task_types: tuple[TaskType, ...], instance_id: str
+) -> TaskQueue | None:
     """原子认领一条 pending 任务（用独立 session，不挂在请求上）"""
     async with AsyncSessionLocal() as session:
         async with session.begin():
             row = await session.execute(
                 select(TaskQueue)
                 .where(
+                    TaskQueue.type.in_(task_types),
                     TaskQueue.status.in_([TaskStatus.PENDING, TaskStatus.RETRY]),
                     TaskQueue.next_run_at <= get_current_time(),
                 )
@@ -156,10 +168,58 @@ async def _try_claim_one() -> TaskQueue | None:
                 return None
             task.status = TaskStatus.RUNNING
             task.attempts += 1
-            task.locked_by = _INSTANCE_ID
+            task.locked_by = instance_id
             task.locked_at = get_current_time()
             task.progress_text = "已认领，准备执行"
             return task
+
+
+async def recover_running_tasks() -> int:
+    """启动时回收上次进程遗留的 RUNNING 任务
+
+    进程崩溃 / 被 kill 时，已认领的任务不会走到 success/retry，会永远停在
+    RUNNING，前端进度卡死。这里在 worker 启动前统一重置：
+
+    - 未达 max_attempts → 重新排为 RETRY，立即可被认领
+    - 已达 max_attempts → 置 FAILED，并把会议标记为失败
+
+    ⚠️ 前提是单实例部署（本项目的 compose 只起一个 backend）。
+    若将来横向扩容，需要改成基于 locked_at 心跳的租约回收，否则一个实例
+    重启会把其他实例正在跑的任务抢回来。
+    """
+    recovered = 0
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            rows = (await session.execute(
+                select(TaskQueue).where(TaskQueue.status == TaskStatus.RUNNING)
+            )).scalars().all()
+            for task in rows:
+                task.locked_by = None
+                task.locked_at = None
+                if task.attempts < task.max_attempts:
+                    task.status = TaskStatus.RETRY
+                    task.next_run_at = get_current_time()
+                    task.progress_text = "进程重启，任务已重新排队"
+                else:
+                    task.status = TaskStatus.FAILED
+                    task.progress_text = "失败（进程重启时已达最大尝试次数）"
+                    task.error_message = task.error_message or "进程重启导致任务中断"
+                    m = await session.get(Meeting, task.meeting_id)
+                    if m is not None and m.status != MeetingStatus.READY:
+                        preserve_existing = (
+                            task.type == TaskType.GENERATE_MINUTES
+                            and (
+                                m.status in (MeetingStatus.TRANSCRIBED, MeetingStatus.READY)
+                                or bool(m.transcript_markdown)
+                            )
+                        )
+                        if not preserve_existing:
+                            m.status = MeetingStatus.FAILED
+                            m.error_message = task.error_message
+                recovered += 1
+    if recovered:
+        logger.warning(f"启动时回收了 {recovered} 个遗留 RUNNING 任务")
+    return recovered
 
 
 async def _dispatch(task: TaskQueue) -> None:
@@ -174,8 +234,20 @@ async def _dispatch(task: TaskQueue) -> None:
         else:
             logger.error(f"未知任务类型: {task.type}")
             await _mark_failed_by_id(task.id, f"未知任务类型: {task.type}")
+    except asyncio.CancelledError:
+        # 服务关闭时 worker 被 cancel：不能让任务永远停在 RUNNING
+        logger.warning(f"task_id={task.id} 被中断，重新排队")
+        try:
+            await mark_retry_or_failed(task.id, task.meeting_id, "服务关闭，任务中断")
+        except Exception as e:
+            logger.warning(f"中断任务回写失败（启动时会统一回收）: {e}")
+        raise
     except Exception as e:
         logger.error(f"_dispatch 顶层异常: {e}", exc_info=True)
+        try:
+            await mark_retry_or_failed(task.id, task.meeting_id, f"任务执行异常: {e}")
+        except Exception as inner:
+            logger.warning(f"异常任务回写失败（启动时会统一回收）: {inner}")
 
 
 # ——— 进度/状态辅助（独立 session，避免污染业务事务）——
@@ -225,13 +297,20 @@ async def mark_retry_or_failed(
     meeting_id: int,
     error: str,
 ) -> None:
-    """失败后：未超 max_attempts → RETRY + 指数退避；否则 FAILED + 改 meeting.status=FAILED"""
+    """失败后：未超 max_attempts → RETRY + 指数退避；否则 FAILED + 改 meeting.status=FAILED
+
+    注意：GENERATE_MINUTES 耗尽重试时，如果会议已有转写内容（或原状态是
+    TRANSCRIBED/READY），不覆盖会议状态，避免把已有转写的会议打成不可恢复的
+    FAILED；错误信息保留在任务行本身。
+    """
     final_failed = False
+    task_type: Optional[TaskType] = None
     async with AsyncSessionLocal() as session:
         async with session.begin():
             task = await session.get(TaskQueue, task_id)
             if task is None:
                 return
+            task_type = task.type
             if task.attempts < task.max_attempts:
                 task.status = TaskStatus.RETRY
                 task.next_run_at = get_current_time() + timedelta(
@@ -254,35 +333,44 @@ async def mark_retry_or_failed(
                 logger.error(
                     f"task_queue_worker task_id={task_id} failed (exhausted): {error}"
                 )
-                # 把会议也置为 FAILED
+                # 仅在没有可保留的转写结果时才把会议置为 FAILED
                 m = await session.get(Meeting, meeting_id)
                 if m:
-                    m.status = MeetingStatus.FAILED
-                    m.error_message = error
+                    preserve_existing = (
+                        task_type == TaskType.GENERATE_MINUTES
+                        and (
+                            m.status in (MeetingStatus.TRANSCRIBED, MeetingStatus.READY)
+                            or bool(m.transcript_markdown)
+                        )
+                    )
+                    if preserve_existing:
+                        logger.warning(
+                            f"会议 {meeting_id} 已有转写内容或状态 {m.status.value}，"
+                            f"纪要任务耗尽后保留原状态（错误记录在任务 {task_id}）"
+                        )
+                    else:
+                        m.status = MeetingStatus.FAILED
+                        m.error_message = error
                 final_failed = True
 
-    # 事务外写审计（避免嵌套连接冲突 + 5 分钟去重被同一事务覆盖）
-    if final_failed:
-        async with AsyncSessionLocal() as session:
-            task = await session.get(TaskQueue, task_id)
-            if task is None:
-                return
-            action_name = (
-                "meeting.transcribe_fail"
-                if task.type == TaskType.TRANSCRIBE
-                else "meeting.minutes_fail"
+    # 事务外写审计：不在业务 AsyncSession 上下文内嵌套打开新 session
+    if final_failed and task_type is not None:
+        action_name = (
+            "meeting.transcribe_fail"
+            if task_type == TaskType.TRANSCRIBE
+            else "meeting.minutes_fail"
+        )
+        try:
+            await record_action(
+                actor=None,
+                action=action_name,
+                target_type="meeting",
+                target_id=str(meeting_id),
+                result="fail",
+                detail={"task_id": task_id, "error": error[:500]},
             )
-            try:
-                await record_action(
-                    actor=None,
-                    action=action_name,
-                    target_type="meeting",
-                    target_id=str(meeting_id),
-                    result="fail",
-                    detail={"task_id": task_id, "error": error[:500]},
-                )
-            except Exception as e:
-                logger.warning(f"audit 写入失败: {e}")
+        except Exception as e:
+            logger.warning(f"audit 写入失败: {e}")
 
 
 # ——— 转写任务 ———
@@ -296,6 +384,7 @@ async def _run_transcribe(task_id: int) -> None:
             return
         meeting_id = task.meeting_id
 
+    tmp_path: Optional[str] = None
     try:
         await update_progress(task_id, 5, "加载会议信息")
         async with AsyncSessionLocal() as session:
@@ -318,13 +407,14 @@ async def _run_transcribe(task_id: int) -> None:
         if not object_key:
             await _mark_failed_by_id(task_id, "会议对象键已丢失")
             return
-        file_bytes = await oss_service.get_file(object_key)
+        # 流式下载到临时文件，避免大音频完整进内存；上传给 ASR 时用文件句柄
+        tmp_path = await oss_service.download_to_file(object_key)
 
         await update_progress(task_id, 50, "ASR 转写中（可能数分钟）")
         async with AsyncSessionLocal() as session:
             m = await session.get(Meeting, meeting_id)
             file_name = m.file_name if m else "audio"
-        result = await asr_service.transcribe_bytes(file_name, file_bytes)
+        result = await asr_service.transcribe_file(file_name, tmp_path)
 
         await update_progress(task_id, 95, "写入数据库")
         async with AsyncSessionLocal() as session:
@@ -355,6 +445,12 @@ async def _run_transcribe(task_id: int) -> None:
     except Exception as e:
         logger.error(f"会议 {meeting_id} 转写失败: {e}", exc_info=True)
         await mark_retry_or_failed(task_id, meeting_id, str(e))
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError as cleanup_err:
+                logger.warning(f"清理转写临时文件失败 {tmp_path}: {cleanup_err}")
 
 
 # ——— 纪要生成任务 ———
@@ -387,8 +483,8 @@ async def _run_minutes(task_id: int) -> None:
             template_key = m.template_key or "标准会议纪要"
             transcript = m.transcript_markdown
 
-        # 模板
-        templates = load_templates()
+        # 模板（文件 I/O 卸载到线程池，避免阻塞 worker 事件循环）
+        templates = await asyncio.to_thread(load_templates)
         template_content = (
             templates.get(template_key) or templates.get("标准会议纪要") or ""
         )
@@ -422,8 +518,9 @@ async def _run_minutes(task_id: int) -> None:
                 await _mark_failed_by_id(task_id, "会议在写入前被删除")
                 return
             m.meeting_minutes = minutes
-            if m.status == MeetingStatus.TRANSCRIBED:
+            if m.status in (MeetingStatus.TRANSCRIBED, MeetingStatus.FAILED):
                 m.status = MeetingStatus.READY
+                m.error_message = None
             await session.commit()
 
         await mark_success(task_id)

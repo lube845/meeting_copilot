@@ -69,7 +69,15 @@ def verify(token: str) -> Optional[dict]:
     # 过期校验（用 payload 里的 exp 字段，不再信任客户端 login_time）
     import time
     exp = payload.get("exp")
-    if exp and time.time() > float(exp):
+    if exp is None:
+        logger.info("auth_token: 缺少过期时间")
+        return None
+    try:
+        exp_ts = float(exp)
+    except (TypeError, ValueError):
+        logger.warning("auth_token: exp 非法")
+        return None
+    if exp_ts <= 0 or time.time() > exp_ts:
         logger.info("auth_token: 已过期")
         return None
 

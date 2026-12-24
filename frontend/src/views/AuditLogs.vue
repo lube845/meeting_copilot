@@ -70,7 +70,7 @@
           @change="handleSearch"
         />
 
-        <el-tooltip content="默认只看写操作；打开后包含页面访问（page.view）等噪音日志">
+        <el-tooltip content="勾选后仅显示写操作；取消勾选包含页面访问（page.view）等噪音日志">
           <el-checkbox v-model="filters.writeOnly" @change="handleSearch">
             只看写操作
           </el-checkbox>
@@ -126,7 +126,7 @@
         <el-table-column label="详情" width="80">
           <template #default="{ row }">
             <el-button
-              v-if="row.detail || row.error_message"
+              v-if="row.detail"
               size="small"
               link
               @click="showDetail(row)"
@@ -184,10 +184,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import { Search, RefreshCw, Download } from 'lucide-vue-next'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
+import { downloadFile } from '@/utils/docx'
 import api from '@/api'
 
 const items = ref([])
@@ -250,11 +251,12 @@ async function loadData() {
       params.start_time = filters.dateRange[0]
       params.end_time = filters.dateRange[1]
     }
-    const res = await api.audit.list(params)
+    const res = await api.audit.list(params, { silent: true })
     items.value = res.items || []
     pagination.total = res.total || 0
   } catch (e) {
     console.error('加载审计日志失败', e)
+    if (e?._mcToastShown) return
     if (e?.response?.status === 403) {
       ElMessage.error('仅管理员可访问')
     } else {
@@ -267,7 +269,10 @@ async function loadData() {
 
 async function loadFilters() {
   try {
-    const [a1, a2] = await Promise.all([api.audit.actions(), api.audit.actors()])
+    const [a1, a2] = await Promise.all([
+      api.audit.actions({ silent: true }),
+      api.audit.actors({ silent: true }),
+    ])
     actions.value = a1.items || []
     actors.value = a2.items || []
   } catch (e) {
@@ -302,15 +307,13 @@ async function handleExport() {
       params.end_time = filters.dateRange[1]
     }
     params.include_page_view = !filters.writeOnly
-    const blob = await api.audit.export(params)
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = `audit_logs_${Date.now()}.csv`
-    a.click()
-    URL.revokeObjectURL(a.href)
+    const blob = await api.audit.export(params, { silent: true })
+    downloadFile(blob, `audit_logs_${Date.now()}.csv`, 'text/csv')
     ElMessage.success('导出成功')
   } catch (e) {
-    ElMessage.error('导出失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('导出失败：' + (e?.response?.data?.detail || e.message))
+    }
   } finally {
     exporting.value = false
   }

@@ -26,6 +26,7 @@ FINE_RULES: list[tuple[str, re.Pattern, str, str | None, str | None]] = [
     ("POST",   re.compile(r"^/api/v1/meetings/init-upload$"),                       "meeting.init_upload",    None, None),
     ("POST",   re.compile(r"^/api/v1/meetings/(?P<id>[^/]+)/upload$"),              "meeting.upload",         "meeting", "id"),
     ("POST",   re.compile(r"^/api/v1/meetings/(?P<id>[^/]+)/minutes$"),             "meeting.generate_minutes", "meeting", "id"),
+    ("POST",   re.compile(r"^/api/v1/meetings/(?P<id>[^/]+)/retranscribe$"),        "meeting.retranscribe",   "meeting", "id"),
     ("DELETE", re.compile(r"^/api/v1/meetings/(?P<id>[^/]+)$"),                     "meeting.delete",         "meeting", "id"),
     # —— 系统设置 ——
     ("PUT",    re.compile(r"^/api/v1/settings/llm$"),                               "settings.update_llm",    None, None),
@@ -43,6 +44,14 @@ FINE_RULES: list[tuple[str, re.Pattern, str, str | None, str | None]] = [
 _SKIP_PATH_PREFIXES = (
     "/api/v1/auth/",          # 登录/改密/登出：拿不到已认证用户，需手动记
     "/api/v1/admin/audit-logs/",  # 审计日志自身的写入入口，避免自审计
+)
+
+# 这些会议操作在路由函数里已手动 record_action（带 detail），中间件必须跳过，
+# 否则一次请求会写两条审计日志（且中间件那条缺少业务上下文）。
+_SKIP_ROUTES = (
+    ("POST", re.compile(r"^/api/v1/meetings/init-upload$")),
+    ("POST", re.compile(r"^/api/v1/meetings/[^/]+/(?:upload|minutes|retranscribe)$")),
+    ("DELETE", re.compile(r"^/api/v1/meetings/[^/]+$")),
 )
 
 
@@ -136,6 +145,8 @@ async def audit_middleware(request: Request, call_next):
 
     # 3.1) 跳过需要手动埋点的接口
     if any(path.startswith(p) for p in _SKIP_PATH_PREFIXES):
+        return response
+    if any(method == m and regex.match(path) for m, regex in _SKIP_ROUTES):
         return response
 
     # 4) 推断 action

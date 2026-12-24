@@ -1,0 +1,120 @@
+# ==========================================
+# meeting-copilot - Docker Build Context 排除规则
+# ==========================================
+# 构建上下文是项目根目录（见 docker-compose 的 context: ..）。
+# 没有这份文件时，docker build 会把以下内容全部发送给 daemon：
+#   - frontend/node_modules/ （数百 MB，无用）
+#   - frontend/dist/        （构建产物，会被 Dockerfile 重新生成）
+#   - docker/.env / .env.dev（含真实密码与密钥，机密）
+#   - .git/ 目录
+# 排除它们既加速构建，也避免把机密送出。
+
+# ------------------
+# Git / 版本控制
+# ------------------
+.git
+.gitignore
+.github/
+.gitattributes
+
+# ------------------
+# 机密文件（绝不能进入构建上下文）
+# ------------------
+**/.env
+**/.env.*
+**/.envrc
+**/*.pem
+**/*.key
+**/secrets*.json
+**/secrets*.yaml
+**/credentials*.json
+.id_rsa
+.npmrc
+.pypirc
+
+# ------------------
+# Python
+# ------------------
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+.pytest_cache/
+
+# ------------------
+# Node.js
+# ------------------
+**/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+**/.vite/
+**/.turbo/
+**/*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ------------------
+# 会议产物 / 运行时数据
+# ------------------
+**/logs/
+**/data/
+**/storage/
+**/output/
+**/uploads/
+**/media/
+**/downloads/
+**/exports/
+**/transcripts/
+**/recordings/
+**/summaries/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.webm
+*.mp4
+*.mov
+*.mkv
+*.docx
+*.xlsx
+*.pdf
+*.csv
+*.db
+*.sqlite
+*.sql
+*.log
+*.log.*
+
+# ------------------
+# 编辑器 / 工具
+# ------------------
+.idea/
+.vscode/
+.vscode-server/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.claude/
+.cursor/
+.continue/
+.codeium/
+
+# ------------------
+# Docker 自身
+# ------------------
+docker/images/
+docker/volumes/
+docker/data/
+**/docker-data/
+docker-compose*.yml

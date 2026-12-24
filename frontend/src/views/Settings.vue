@@ -67,7 +67,7 @@
             <el-icon><Mic /></el-icon>
             ASR 配置
           </span>
-          <el-tag size="small" type="info">内置 FunASR 时通常无需修改</el-tag>
+          <el-tag size="small" type="info">外部 ASR 服务配置</el-tag>
         </div>
       </template>
 
@@ -175,7 +175,7 @@ async function handleSaveLlm() {
     })
     ElMessage.success('LLM 配置已保存')
   } catch (e) {
-    ElMessage.error('保存失败')
+    if (!e?._mcToastShown) ElMessage.error('保存失败：' + (e?.response?.data?.detail || e.message))
   } finally {
     savingLlm.value = false
   }
@@ -207,7 +207,7 @@ async function handleSaveAsr() {
     })
     ElMessage.success('ASR 配置已保存')
   } catch (e) {
-    ElMessage.error('保存失败')
+    if (!e?._mcToastShown) ElMessage.error('保存失败：' + (e?.response?.data?.detail || e.message))
   } finally {
     savingAsr.value = false
   }
@@ -219,6 +219,7 @@ async function handleTestAsr() {
   try {
     asrTestResult.value = await api.settings.testAsr({
       api_url: asrForm.api_url,
+      api_key: asrForm.api_key,
     })
   } catch (e) {
     asrTestResult.value = { success: false, message: e?.response?.data?.detail || e.message }

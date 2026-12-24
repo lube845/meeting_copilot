@@ -16,14 +16,22 @@ export const getTimezone = () => {
   return 'Asia/Shanghai'
 }
 
+function toZoned(date) {
+  if (!date) return null
+  const parsed = dayjs(date)
+  if (!parsed.isValid()) return null
+  const zoned = dayjs.tz(date, getTimezone())
+  return zoned.isValid() ? zoned : null
+}
+
 export function formatDate(date, formatStr = 'YYYY-MM-DD HH:mm:ss') {
-  if (!date) return '-'
-  return dayjs.tz(date, getTimezone()).format(formatStr)
+  const zoned = toZoned(date)
+  return zoned ? zoned.format(formatStr) : '-'
 }
 
 export function formatDateOnly(date) {
-  if (!date) return '-'
-  return dayjs.tz(date, getTimezone()).format('YYYY-MM-DD')
+  const zoned = toZoned(date)
+  return zoned ? zoned.format('YYYY-MM-DD') : '-'
 }
 
 export function now() {
@@ -31,11 +39,13 @@ export function now() {
 }
 
 export function startOfDay(date) {
-  return dayjs.tz(date, getTimezone()).startOf('day')
+  const zoned = toZoned(date)
+  return zoned ? zoned.startOf('day') : null
 }
 
 export function endOfDay(date) {
-  return dayjs.tz(date, getTimezone()).endOf('day')
+  const zoned = toZoned(date)
+  return zoned ? zoned.endOf('day') : null
 }
 
 export default {

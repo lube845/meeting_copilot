@@ -73,7 +73,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue'
+import { ref, onBeforeUnmount } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { ElMessage } from 'element-plus'
 import api from '@/api'
@@ -91,7 +91,9 @@ const realProgress = ref(0)
 const taskFailed = ref(false)
 
 let pollTimer = null
+let pollToken = 0
 
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024  // 500MB，与后端/nginx 对齐
 const ACCEPT_FORMATS = ['wav', 'mp3', 'mp4', 'm4a', 'flac', 'ogg', 'webm', 'amr']
 
 function fileExt(name) {
@@ -139,6 +141,11 @@ function isDoneStatus(s) {
 function handleFileChange(file, list) {
   fileList.value = list.slice(-1)
   if (!file.raw) return
+  if (file.raw.size > MAX_UPLOAD_BYTES) {
+    ElMessage.error('文件过大，单文件不能超过 500MB')
+    fileList.value = []
+    return
+  }
   const ext = fileExt(file.name)
   if (!ACCEPT_FORMATS.includes(ext)) {
     ElMessage.error(`不支持的格式 .${ext}`)
@@ -183,7 +190,9 @@ async function handleStartUpload() {
     progressText.value = '正在转写音频...'
     startPolling(res.meeting_id || init.meeting_id)
   } catch (e) {
-    ElMessage.error('上传失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('上传失败：' + (e?.response?.data?.detail || e.message))
+    }
     emit('failed', e)
   } finally {
     uploading.value = false
@@ -191,6 +200,8 @@ async function handleStartUpload() {
 }
 
 function startPolling(meetingId) {
+  stopPolling()
+  const token = ++pollToken
   polling.value = true
   taskFailed.value = false
   realProgress.value = 0
@@ -198,14 +209,18 @@ function startPolling(meetingId) {
   let ticks = 0
   const MAX_TICKS = 600  // 2s 一次，最多 20 分钟
 
-  pollTimer = setInterval(async () => {
+  const tick = async () => {
+    if (token !== pollToken) return
+    pollTimer = null
     ticks++
+    let finished = false
     try {
       // 同时拉 meeting 状态 + 任务进度
       const [m, t] = await Promise.all([
-        api.meeting.get(meetingId),
-        api.meeting.getTask(meetingId).catch(() => null),
+        api.meeting.get(meetingId, { silent: true }),
+        api.meeting.getTask(meetingId, { silent: true }).catch(() => null),
       ])
+      if (token !== pollToken) return
       currentMeeting.value = m
       if (t) {
         task.value = t
@@ -216,6 +231,7 @@ function startPolling(meetingId) {
         }
       }
       if (isDoneStatus(m.status)) {
+        finished = true
         stopPolling()
         if (m.status === 'failed' || m.status === 'transcribe_failed') {
           ElMessage.error('转写失败：' + (m.error_message || ''))
@@ -224,20 +240,28 @@ function startPolling(meetingId) {
           ElMessage.success('转写完成！')
           emit('completed', m)
         }
+        return
       }
     } catch (e) {
       console.error('轮询失败', e)
     }
+    if (finished || token !== pollToken) return
     if (ticks >= MAX_TICKS) {
       stopPolling()
       ElMessage.warning('转写超时，请稍后到会议列表查看')
+      return
     }
-  }, 2000)
+    // 当前请求 settle 后再调度下一次，避免请求堆叠/泄漏
+    pollTimer = setTimeout(tick, 2000)
+  }
+
+  pollTimer = setTimeout(tick, 2000)
 }
 
 function stopPolling() {
-  if (pollTimer) {
-    clearInterval(pollTimer)
+  pollToken++
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
     pollTimer = null
   }
   polling.value = false

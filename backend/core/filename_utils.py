@@ -30,6 +30,15 @@ def sanitize_filename(name: str | None, max_len: int = 200, default: str = "meet
     return name or default
 
 
+def _ascii_stem(text: str) -> str:
+    return _ASCII_FALLBACK_RE.sub("_", text).strip("._-")
+
+
+def _ascii_ext(text: str) -> str:
+    # 扩展名只保留安全字母数字（最长 16），避免非 ASCII 后缀进入 latin-1 响应头
+    return re.sub(r"[^A-Za-z0-9]", "", text)[:16]
+
+
 def build_content_disposition(
     filename: str,
     disposition: str = "attachment",
@@ -40,14 +49,28 @@ def build_content_disposition(
     Args:
         filename: 展示给用户的文件名（可含中文）
         disposition: disposition 类型，默认 attachment
-        fallback: ASCII 兜底文件名（不含扩展名时由调用方拼好）
+        fallback: ASCII 兜底文件名（可带扩展名）
     """
     safe = sanitize_filename(filename)
-    ascii_name = _ASCII_FALLBACK_RE.sub("_", safe).strip("._-")
-    if not ascii_name:
-        ascii_name = fallback
-    elif "." not in ascii_name and "." in safe:
-        # 保住扩展名，避免老客户端存成无扩展名的文件
-        ascii_name = ascii_name + "." + safe.rsplit(".", 1)[-1]
+
+    # 先拆分 stem / ext 再分别做 ASCII 清洗：避免中文 stem 被清洗成空后
+    # 又把原扩展名拼一遍（"会议纪要.docx" → "docx.docx"），同时防止
+    # 非 ASCII 扩展名漏进 latin-1 响应头导致 Starlette UnicodeEncodeError。
+    stem, dot, ext = safe.rpartition(".")
+    if not dot:
+        stem, ext = safe, ""
+
+    ascii_stem = _ascii_stem(stem)
+    ascii_ext = _ascii_ext(ext)
+
+    if not ascii_stem:
+        fb_stem, fb_dot, fb_ext = fallback.rpartition(".")
+        if not fb_dot:
+            fb_stem, fb_ext = fallback, ""
+        ascii_stem = _ascii_stem(fb_stem) or "download"
+        if not ascii_ext:
+            ascii_ext = _ascii_ext(fb_ext)
+
+    ascii_name = f"{ascii_stem}.{ascii_ext}" if ascii_ext else ascii_stem
     quoted = quote(safe, safe="")
     return f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}"

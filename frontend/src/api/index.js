@@ -7,6 +7,9 @@ const request = axios.create({
   timeout: 600000  // 10分钟，长任务用
 })
 
+// 并发 401 时只跳转/提示一次
+let isRedirecting401 = false
+
 // 自动注入 X-User-Info 头（HMAC 签名 token）
 request.interceptors.request.use(
   config => {
@@ -22,23 +25,35 @@ request.interceptors.request.use(
 request.interceptors.response.use(
   response => response.data,
   error => {
-    const { response } = error
+    const { response, config } = error
     const message = response?.data?.detail || response?.data?.message || '请求失败'
+    // silent: true 的请求失败由调用方自行处理（例如后台审计埋点、页面自定义错误 UI）
+    const silent = Boolean(config?.silent)
+    error._mcToastShown = false
 
     // 401 统一处理：清掉登录态，由路由守卫拦截
     if (response?.status === 401) {
       clearAuthSession()
-      // 避免在登录页重复提示
+      // 避免在登录页重复提示；登录接口错误由 Login.vue 的 catch 展示
       if (window.location.pathname !== '/login') {
-        ElMessage.error(message || '登录已过期')
-        setTimeout(() => {
-          window.location.href = '/login'
-        }, 500)
+        error._mcToastShown = true
+        if (!isRedirecting401) {
+          isRedirecting401 = true
+          if (!silent) {
+            ElMessage.error(message || '登录已过期')
+          }
+          setTimeout(() => {
+            window.location.href = '/login'
+          }, 500)
+        }
       }
       return Promise.reject(error)
     }
 
-    ElMessage.error(message)
+    if (!silent) {
+      ElMessage.error(message)
+      error._mcToastShown = true
+    }
     return Promise.reject(error)
   }
 )
@@ -46,9 +61,8 @@ request.interceptors.response.use(
 export default {
   auth: {
     login: (data) => request.post('/auth/login', data),
-    logout: () => request.post('/auth/logout'),
+    logout: () => request.post('/auth/logout', null, { silent: true }),
     me: () => request.get('/auth/me'),
-    changePassword: (data) => request.post('/auth/change-password', data),
   },
 
   meeting: {
@@ -58,31 +72,33 @@ export default {
       }
       return res
     }),
-    get: (id) => request.get(`/meetings/${id}`),
+    get: (id, config = {}) => request.get(`/meetings/${id}`, config),
+    owners: () => request.get('/meetings/owners'),
     initUpload: (data) => request.post('/meetings/init-upload', data),
     upload: (id, formData) => request.post(`/meetings/${id}/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' }
     }),
     delete: (id) => request.delete(`/meetings/${id}`),
     generateMinutes: (id, data) => request.post(`/meetings/${id}/minutes`, data),
-    getTask: (id) => request.get(`/meetings/${id}/task`),
+    retranscribe: (id) => request.post(`/meetings/${id}/retranscribe`),
+    getTask: (id, config = {}) => request.get(`/meetings/${id}/task`, config),
     getPlayUrl: (id) => request.get(`/meetings/${id}/play`),
     exportDocx: (id) => request.get(`/meetings/${id}/export-docx`, { responseType: 'blob' }),
   },
 
   audit: {
-    list: (params) => request.get('/admin/audit-logs', { params }),
-    actions: () => request.get('/admin/audit-logs/actions'),
-    actors: () => request.get('/admin/audit-logs/actors'),
-    export: (params) => request.get('/admin/audit-logs/export', {
-      params, responseType: 'blob',
+    list: (params, config = {}) => request.get('/admin/audit-logs', { params, ...config }),
+    actions: (config = {}) => request.get('/admin/audit-logs/actions', config),
+    actors: (config = {}) => request.get('/admin/audit-logs/actors', config),
+    export: (params, config = {}) => request.get('/admin/audit-logs/export', {
+      params, responseType: 'blob', ...config,
     }),
-    // 前端埋点写入入口（任意已登录用户）
-    record: (data) => request.post('/admin/audit-logs/record', data),
+    // 前端埋点写入入口（任意已登录用户）；后台静默上报，失败不弹 toast
+    record: (data) => request.post('/admin/audit-logs/record', data, { silent: true }),
   },
 
   transcript: {
-    get: (id) => request.get(`/meetings/${id}/transcript`)
+    get: (id, config = {}) => request.get(`/meetings/${id}/transcript`, config)
   },
 
   asr: {
@@ -92,11 +108,11 @@ export default {
   settings: {
     getLlm: () => request.get('/settings/llm'),
     updateLlm: (data) => request.put('/settings/llm', data),
-    testLlm: (data) => request.post('/settings/llm/test', data),
+    testLlm: (data) => request.post('/settings/llm/test', data, { silent: true }),
 
     getAsr: () => request.get('/settings/asr'),
     updateAsr: (data) => request.put('/settings/asr', data),
-    testAsr: (data) => request.post('/settings/asr/test', data),
+    testAsr: (data) => request.post('/settings/asr/test', data, { silent: true }),
 
     getTemplates: () => request.get('/settings/templates')
   },

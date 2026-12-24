@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { getUserInfo, getAuthToken, isSessionExpired } from '@/utils/auth'
+import { getUserInfo, getAuthToken, isSessionExpired, clearAuthSession } from '@/utils/auth'
 import { audit } from '@/utils/audit'
 
 const routes = [
@@ -8,12 +8,6 @@ const routes = [
     name: 'Login',
     component: () => import('@/views/Login.vue'),
     meta: { public: true }
-  },
-  {
-    path: '/change-password',
-    name: 'ChangePassword',
-    component: () => import('@/views/ChangePassword.vue'),
-    meta: { public: true, allowWhenMustChange: true }
   },
   {
     path: '/',
@@ -55,6 +49,15 @@ const routes = [
         meta: { adminOnly: true }
       }
     ]
+  },
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'NotFound',
+    redirect: () => {
+      const hasToken = !!getAuthToken()
+      const userInfo = getUserInfo()
+      return hasToken && userInfo ? '/home' : '/login'
+    }
   }
 ]
 
@@ -67,9 +70,13 @@ router.beforeEach((to, from, next) => {
   const userInfo = getUserInfo()
   const hasToken = !!getAuthToken()
 
-  // 公开页（/login、/change-password）放行
+  // 公开页（/login）放行
   if (to.meta.public) {
-    if (hasToken && to.path === '/login') {
+    if (!hasToken || !userInfo) {
+      // 清理残留的不完整登录态，避免后续守卫/页面拿半截 session
+      clearAuthSession()
+    }
+    if (hasToken && userInfo && to.path === '/login') {
       // 已登录用户访问 /login → 跳转主页
       next('/home')
       return
@@ -78,8 +85,9 @@ router.beforeEach((to, from, next) => {
     return
   }
 
-  // 受保护页面：未登录跳 /login
+  // 受保护页面：未登录/登录态不完整先清 session 再跳 /login
   if (!hasToken || !userInfo) {
+    clearAuthSession()
     next({ path: '/login', query: { redirect: to.fullPath } })
     return
   }
@@ -90,14 +98,9 @@ router.beforeEach((to, from, next) => {
     return
   }
 
-  // 强制改密拦截：除改密页外都不让进
-  if (userInfo.must_change_password && !to.meta.allowWhenMustChange) {
-    next({ path: '/change-password', query: { forced: '1' } })
-    return
-  }
-
   // 已过期清掉并跳登录
   if (isSessionExpired()) {
+    clearAuthSession()
     next({ path: '/login', query: { redirect: to.fullPath } })
     return
   }

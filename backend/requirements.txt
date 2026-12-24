@@ -23,3 +23,6 @@ requests==2.31.0
 
 # Document export
 pypandoc==1.11
+
+# Timezone data (ensure ZoneInfo works in slim images)
+tzdata==2024.1

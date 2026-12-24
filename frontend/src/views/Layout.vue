@@ -56,11 +56,7 @@
             </span>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="changePwd">
-                  <el-icon><KeyRound /></el-icon>
-                  修改密码
-                </el-dropdown-item>
-                <el-dropdown-item command="logout" divided>
+                <el-dropdown-item command="logout">
                   <el-icon><LogOut /></el-icon>
                   退出登录
                 </el-dropdown-item>
@@ -80,7 +76,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { AudioLines, LayoutDashboard, FileText, Files, Settings, UserCircle, LogOut, KeyRound, ScrollText } from 'lucide-vue-next'
+import { AudioLines, LayoutDashboard, FileText, Files, Settings, UserCircle, LogOut, ScrollText } from 'lucide-vue-next'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { now } from '@/utils/timezone'
 import { getUserInfo, logout as clearAuth } from '@/utils/auth'
@@ -129,29 +125,6 @@ async function handleUserCommand(cmd) {
     clearAuth()
     ElMessage.success('已退出')
     router.push('/login')
-  } else if (cmd === 'changePwd') {
-    ElMessageBox.prompt('请输入新密码（至少 6 位）', '修改密码', {
-      confirmButtonText: '修改',
-      cancelButtonText: '取消',
-      inputType: 'password',
-      inputValidator: (val) => (val && val.length >= 6) || '密码至少 6 位'
-    })
-      .then(async ({ value }) => {
-        try {
-          // 旧密码校验：让用户输入旧密码后再确认
-          const { value: oldPwd } = await ElMessageBox.prompt('请输入当前密码', '身份验证', {
-            inputType: 'password',
-            confirmButtonText: '下一步',
-          })
-          await api.auth.changePassword({ old_password: oldPwd, new_password: value })
-          ElMessage.success('密码已修改')
-        } catch (e) {
-          if (e !== 'cancel' && e !== 'close') {
-            ElMessage.error(e?.response?.data?.detail || '修改失败')
-          }
-        }
-      })
-      .catch(() => {})
   }
 }
 

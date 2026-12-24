@@ -26,6 +26,5 @@ class User(Base):
         comment="账号来源：local=本地密码，oa=OA 认证",
     )
     is_admin = Column(Boolean, default=False, nullable=False, comment="是否管理员")
-    must_change_password = Column(Boolean, default=False, nullable=False, comment="是否强制改密")
     created_at = Column(DateTime, default=get_current_time, comment="创建时间")
     updated_at = Column(DateTime, default=get_current_time, onupdate=get_current_time, comment="更新时间")

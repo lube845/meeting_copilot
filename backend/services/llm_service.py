@@ -77,7 +77,11 @@ class LLMService:
         payload = {
             "model": self._config["model"],
             "messages": messages,
-            "temperature": self._config.get("temperature", 0.1),
+            "temperature": (
+                temperature
+                if temperature is not None
+                else self._config.get("temperature", 0.1)
+            ),
             # 不传 max_tokens 时走系统设置（数据库 LLM_MAX_TOKENS 优先、env 兜底）
             "max_tokens": max_tokens or self._config.get("max_tokens") or settings.LLM_MAX_TOKENS,
             "stream": False,

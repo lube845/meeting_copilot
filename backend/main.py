@@ -16,6 +16,7 @@ from backend.core.config import settings
 from backend.core.database import init_db
 from backend.services.oss_service import oss_service
 from backend.services import task_queue_service
+from backend.models.task_queue import TaskType
 from backend.middleware.audit_middleware import audit_middleware
 from backend.api import asr_router, meeting_router, transcript_router, settings_router
 from backend.api.audit_log import router as audit_log_router
@@ -38,7 +39,9 @@ async def lifespan(app: FastAPI):
         await init_db()
         logger.info("数据库初始化完成")
     except Exception as e:
-        logger.error(f"数据库初始化失败: {e}")
+        logger.error(f"数据库初始化失败: {e}", exc_info=True)
+        # 启动失败要快速暴露，不能吞异常让 /health 假绿
+        raise
 
     try:
         await oss_service.init_buckets()
@@ -46,21 +49,32 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"MinIO存储桶初始化失败（桶可能已存在）: {e}")
 
-    # 启动 task_queue 后台 worker
+    # 回收上次进程遗留的 RUNNING 任务（避免进度永远卡住）
+    try:
+        await task_queue_service.recover_running_tasks()
+    except Exception as e:
+        logger.warning(f"回收遗留任务失败（worker 仍会正常启动）: {e}")
+
+    # 启动 task_queue 后台 worker（转写与纪要分开，避免长 LLM 任务堵住转写）
     shutdown_event = asyncio.Event()
     task_queue_service.install_shutdown_event(shutdown_event)
-    worker_task = asyncio.create_task(task_queue_service.worker_loop())
+    workers = [
+        asyncio.create_task(
+            task_queue_service.worker_loop((TaskType.TRANSCRIBE,), "transcribe")
+        ),
+        asyncio.create_task(
+            task_queue_service.worker_loop((TaskType.GENERATE_MINUTES,), "minutes")
+        ),
+    ]
 
     try:
         yield
     finally:
         logger.info("正在关闭应用...")
         shutdown_event.set()
-        worker_task.cancel()
-        try:
-            await worker_task
-        except (asyncio.CancelledError, Exception):
-            pass
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         logger.info("task_queue_worker 已停止")
 
 
@@ -101,11 +115,11 @@ app.middleware("http")(audit_middleware)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
-    logger.error(f"全局异常: {exc}")
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "服务器内部错误", "message": str(exc)},
-    )
+    logger.error(f"全局异常: {exc}", exc_info=True)
+    content = {"detail": "服务器内部错误"}
+    if settings.DEBUG:
+        content["message"] = str(exc)
+    return JSONResponse(status_code=500, content=content)
 
 
 @app.exception_handler(RequestValidationError)

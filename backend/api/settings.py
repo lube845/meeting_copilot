@@ -5,6 +5,9 @@
 - 读接口（GET）  : 登录即可
 - 写/测接口      : 仅管理员（require_admin）
 """
+import asyncio
+import logging
+
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 
@@ -19,7 +22,7 @@ from backend.services.meeting_service import test_llm_connection, test_asr_conne
 from backend.services.llm_service import llm_service
 from backend.services.asr_service import asr_service
 from backend.core.config import settings
-from backend.core.url_safety import assert_safe_http_url, UnsafeURLError
+from backend.core.url_safety import assert_safe_http_url_async, UnsafeURLError
 from backend.schemas.meeting import (
     LLMConfigRequest,
     LLMConfigResponse,
@@ -30,10 +33,11 @@ from backend.schemas.meeting import (
 from backend.api.auth import get_current_user, require_admin
 
 router = APIRouter(prefix="/settings", tags=["settings"], dependencies=[Depends(get_current_user)])
+logger = logging.getLogger(__name__)
 
 
-def _assert_service_url(url: str, label: str) -> None:
-    """统一的 LLM/ASR 地址校验（SSRF 防护）
+async def _assert_service_url(url: str, label: str) -> None:
+    """统一的 LLM/ASR 地址校验（SSRF 防护，异步避免 DNS 阻塞事件循环）
 
     按 ALLOW_INTERNAL_SERVICE_URLS 决定是否允许指向内网地址：
     - True（默认）：允许回环与 RFC1918 / fc00::/7（ASR、LLM 常与后端同机同网段）
@@ -41,7 +45,9 @@ def _assert_service_url(url: str, label: str) -> None:
     链路本地（169.254/16，云元数据）、非 http(s) 协议永远拒绝。
     """
     try:
-        assert_safe_http_url(url, allow_private=settings.ALLOW_INTERNAL_SERVICE_URLS)
+        await assert_safe_http_url_async(
+            url, allow_private=settings.ALLOW_INTERNAL_SERVICE_URLS
+        )
     except UnsafeURLError as e:
         raise HTTPException(status_code=400, detail=f"{label} 不合法: {e}")
 
@@ -76,7 +82,7 @@ async def update_llm_config(body: LLMConfigRequest):
         updates.append(("LLM_MODEL", body.model, False))
     if body.api_endpoint is not None:
         # SSRF 防护：写入前先校验目标 URL（LLM 侧此前缺失，ASR 侧有）
-        _assert_service_url(body.api_endpoint, "LLM API URL")
+        await _assert_service_url(body.api_endpoint, "LLM API URL")
         updates.append(("LLM_API_ENDPOINT", body.api_endpoint, False))
     if body.temperature is not None:
         updates.append(("LLM_TEMPERATURE", str(body.temperature), False))
@@ -109,7 +115,7 @@ async def test_llm(body: LLMConfigRequest):
     if not model:
         raise HTTPException(status_code=400, detail="LLM 模型未配置")
     # SSRF 防护：测试接口同样会让服务端发起请求，必须校验
-    _assert_service_url(api_endpoint, "LLM API URL")
+    await _assert_service_url(api_endpoint, "LLM API URL")
 
     result = await test_llm_connection(
         api_endpoint=api_endpoint,
@@ -135,7 +141,7 @@ async def update_asr_config(body: ASRConfigRequest):
     """更新 ASR 配置（仅管理员）"""
     if body.api_url is not None:
         # SSRF 防护：写入前先校验目标 URL
-        _assert_service_url(body.api_url, "ASR API URL")
+        await _assert_service_url(body.api_url, "ASR API URL")
         await config_service.upsert_setting("ASR_API_URL", body.api_url)
     if body.api_key is not None and body.api_key != "***":
         await config_service.upsert_setting("ASR_API_KEY", body.api_key, is_secret=True)
@@ -149,37 +155,47 @@ async def test_asr(body: ASRConfigRequest):
     """测试 ASR 服务连通性（仅管理员）"""
     cfg = await config_service.get_asr_config()
     api_url = body.api_url or cfg.get("api_url", "")
+    api_key = (
+        body.api_key
+        if body.api_key and body.api_key != "***"
+        else cfg.get("api_key", "")
+    )
     if not api_url:
         raise HTTPException(status_code=400, detail="ASR API URL 未配置")
-    _assert_service_url(api_url, "ASR API URL")
-    return await test_asr_connection(api_url)
+    await _assert_service_url(api_url, "ASR API URL")
+    return await test_asr_connection(api_url, api_key)
 
 
 @router.get("/templates", response_model=TemplatesResponse)
 async def get_templates():
     """获取会议纪要模板列表"""
-    return TemplatesResponse(templates=load_templates())
+    templates = await asyncio.to_thread(load_templates)
+    return TemplatesResponse(templates=templates)
 
 
 @router.put("/templates", response_model=TemplatesResponse, dependencies=[Depends(require_admin)])
 async def upsert_template_endpoint(body: TemplateUpsertRequest):
     """新增或更新一个模板（按 key 唯一，仅管理员）"""
     try:
-        templates = upsert_template(body.key, body.content)
+        templates = await asyncio.to_thread(upsert_template, body.key, body.content)
         return TemplatesResponse(templates=templates)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"保存模板失败: {e}")
+        logger.error(f"保存模板失败: {e}", exc_info=True)
+        detail = f"保存模板失败: {e}" if settings.DEBUG else "保存模板失败"
+        raise HTTPException(status_code=500, detail=detail)
 
 
 @router.delete("/templates/{key}", response_model=TemplatesResponse, dependencies=[Depends(require_admin)])
 async def delete_template_endpoint(key: str):
     """删除一个模板（仅管理员）"""
     try:
-        templates = delete_template(key)
+        templates = await asyncio.to_thread(delete_template, key)
         return TemplatesResponse(templates=templates)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"删除模板失败: {e}")
+        logger.error(f"删除模板失败: {e}", exc_info=True)
+        detail = f"删除模板失败: {e}" if settings.DEBUG else "删除模板失败"
+        raise HTTPException(status_code=500, detail=detail)

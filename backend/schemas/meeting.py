@@ -7,6 +7,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.core.filename_utils import sanitize_filename
 
+# 上传大小上限：与 nginx client_max_body_size 对齐
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500MB
+
 
 # ---------- Init Upload ----------
 
@@ -15,7 +18,9 @@ class MeetingInitUploadRequest(BaseModel):
     注：MD5 改由后端读取文件时实算，不再由前端声明（防止伪造 / 篡改）
     """
     file_name: str = Field(..., description="原始文件名", max_length=255)
-    file_size: int = Field(..., ge=0, description="文件大小(字节)")
+    file_size: int = Field(
+        ..., ge=0, le=MAX_UPLOAD_BYTES, description="文件大小(字节)"
+    )
     file_type: Optional[str] = Field(None, description="文件扩展名")
 
     @field_validator("file_name")
@@ -57,6 +62,12 @@ class MeetingResponse(MeetingBase):
     id: int
     transcript_markdown: Optional[str] = None
     meeting_minutes: Optional[str] = None
+    owner_loginid: Optional[str] = Field(
+        None, description="归属账号（普通用户只会看到自己的；管理员可见全部）"
+    )
+    has_audio: bool = Field(
+        False, description="是否有已上传音频（供前端判断能否重新转写）"
+    )
 
     class Config:
         from_attributes = True

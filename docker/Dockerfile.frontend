@@ -31,10 +31,11 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 COPY docker/nginx-main.conf /etc/nginx/nginx.conf
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 
-EXPOSE 80
+EXPOSE 8080
 
 # nginx:alpine 自带 nginx 用户（uid 101）；非 root 运行
-# 非 root 需要主配置把 pid / 临时目录放到 /tmp，否则会因权限不足起不来
+# 非 root 需监听 8080 非特权端口（见 docker/nginx.conf），并依赖主配置把
+# pid / 临时目录放到 /tmp，否则会因权限不足起不来
 USER nginx
 
 CMD ["nginx", "-g", "daemon off;"]

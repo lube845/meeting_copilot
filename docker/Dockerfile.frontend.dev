@@ -8,7 +8,8 @@ RUN npm config set registry https://registry.npmmirror.com
 
 # 先单独复制 package 文件，利用层缓存
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm install \
+    && chown -R node:node /app
 
 # 不再 COPY 源码，源码通过 volume 挂载进来，方便热重载
 

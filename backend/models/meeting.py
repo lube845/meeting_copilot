@@ -3,7 +3,7 @@
 """
 import enum
 from sqlalchemy import (
-    Column, Integer, String, DateTime, Text, Float, ForeignKey, JSON, Enum
+    Column, Integer, BigInteger, String, DateTime, Text, Float, ForeignKey, JSON, Enum
 )
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import relationship
@@ -35,9 +35,15 @@ class Meeting(Base):
 
     id = Column(Integer, primary_key=True, index=True)
 
+    # 归属账号：普通用户只能看到自己创建的会议，管理员看全部
+    owner_loginid = Column(
+        String(50), nullable=True, index=True,
+        comment="归属账号 loginid（历史数据回填给默认管理员）",
+    )
+
     # 文件信息
     file_name = Column(String(255), nullable=False, comment="原始文件名")
-    file_size = Column(Integer, default=0, comment="文件大小(字节)")
+    file_size = Column(BigInteger, default=0, comment="文件大小(字节)")
     file_md5 = Column(String(32), nullable=True, index=True, comment="文件 MD5")
     file_type = Column(String(20), nullable=True, comment="文件类型(mp3/wav/...)")
     duration = Column(Float, nullable=True, comment="录音时长(秒)")

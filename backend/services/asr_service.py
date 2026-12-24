@@ -15,55 +15,53 @@ class AsrService:
 
     def __init__(self, timeout: float = 1800):
         self.timeout = timeout  # 默认 30 分钟（大文件长音视频小）
-        self._api_url: str | None = None
+        self._api_url: str = ""
+        self._api_key: str = ""
+        self._loaded = False
 
-    async def _resolve_api_url(self) -> str:
-        """读取 ASR 服务 URL：优先数据库配置（前端「系统设置」在线修改），其次 .env 默认值
+    async def _resolve_config(self) -> tuple[str, str]:
+        """读取 ASR 服务 URL / API Key：数据库优先，.env 兜底
 
         与 LLM 侧保持一致：config_service 内部就是「数据库优先、env 兜底」，
         .env 里的 ASR_API_URL 只作为部署期的默认值。
         """
-        if self._api_url:
-            return self._api_url
-        cfg = await config_service.get_asr_config()
-        self._api_url = (cfg.get("api_url") or "").rstrip("/")
-        return self._api_url
+        if not self._loaded:
+            cfg = await config_service.get_asr_config()
+            self._api_url = (cfg.get("api_url") or "").rstrip("/")
+            self._api_key = cfg.get("api_key") or ""
+            self._loaded = True
+        return self._api_url, self._api_key
 
     async def refresh_config(self):
-        self._api_url = None
+        self._loaded = False
+
+    @staticmethod
+    def _auth_headers(api_key: str) -> dict:
+        return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     async def health(self) -> dict:
         """健康检查：调用 ASR 服务的 /health"""
-        api_url = await self._resolve_api_url()
+        api_url, api_key = await self._resolve_config()
         if not api_url:
             return {"status": "not_configured", "model_loaded": False, "supported_formats": []}
         try:
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"{api_url}/health")
+                resp = await client.get(
+                    f"{api_url}/health", headers=self._auth_headers(api_key)
+                )
                 resp.raise_for_status()
                 return resp.json()
         except Exception as e:
             logger.warning(f"ASR 健康检查失败: {e}")
             return {"status": "unreachable", "model_loaded": False, "error": str(e)}
 
-    async def transcribe_bytes(self, filename: str, content: bytes) -> dict:
-        """上传音频字节到 ASR 服务，返回 (markdown, segments, speaker_cnt)
-
-        Raises:
-            RuntimeError: ASR 服务未配置或调用失败
-        """
-        api_url = await self._resolve_api_url()
-        if not api_url:
-            raise RuntimeError("ASR_API_URL 未配置；请检查 .env 或 /settings/asr")
-
-        content_type = self._guess_content_type(filename)
-        files = {"upload_file": (filename or "audio.wav", content, content_type)}
-
+    async def _request_transcribe(self, api_url: str, api_key: str, files: dict) -> dict:
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.post(
                     f"{api_url}/transcribe_upload/",
                     files=files,
+                    headers=self._auth_headers(api_key),
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -82,6 +80,35 @@ class AsrService:
             "segments": data.get("segments", []),
             "speaker_cnt": data.get("speaker_cnt", 0),
         }
+
+    async def transcribe_bytes(self, filename: str, content: bytes) -> dict:
+        """上传音频字节到 ASR 服务，返回 (markdown, segments, speaker_cnt)
+
+        Raises:
+            RuntimeError: ASR 服务未配置或调用失败
+        """
+        api_url, api_key = await self._resolve_config()
+        if not api_url:
+            raise RuntimeError("ASR_API_URL 未配置；请检查 .env 或 /settings/asr")
+
+        content_type = self._guess_content_type(filename)
+        files = {"upload_file": (filename or "audio.wav", content, content_type)}
+        return await self._request_transcribe(api_url, api_key, files)
+
+    async def transcribe_file(self, filename: str, file_path: str) -> dict:
+        """以文件句柄流式上传音频到 ASR 服务，避免把大文件整块读进内存
+
+        Raises:
+            RuntimeError: ASR 服务未配置或调用失败
+        """
+        api_url, api_key = await self._resolve_config()
+        if not api_url:
+            raise RuntimeError("ASR_API_URL 未配置；请检查 .env 或 /settings/asr")
+
+        content_type = self._guess_content_type(filename)
+        with open(file_path, "rb") as fh:
+            files = {"upload_file": (filename or "audio.wav", fh, content_type)}
+            return await self._request_transcribe(api_url, api_key, files)
 
     @staticmethod
     def _guess_content_type(filename: str) -> str:

@@ -167,7 +167,7 @@ async function loadData() {
     const res = await api.templates.list()
     templates.value = res.templates || {}
   } catch (e) {
-    ElMessage.error('加载模板失败')
+    if (!e?._mcToastShown) ElMessage.error('加载模板失败')
   } finally {
     loading.value = false
   }
@@ -202,7 +202,9 @@ async function handleSubmit() {
     dialog.visible = false
     await loadData()
   } catch (e) {
-    ElMessage.error('保存失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('保存失败：' + (e?.response?.data?.detail || e.message))
+    }
   } finally {
     dialog.saving = false
   }
@@ -214,7 +216,9 @@ async function handleDelete(row) {
     ElMessage.success(`模板 “${row.key}” 已删除`)
     await loadData()
   } catch (e) {
-    ElMessage.error('删除失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('删除失败：' + (e?.response?.data?.detail || e.message))
+    }
   }
 }
 

@@ -1,6 +1,7 @@
 """
 数据库连接和会话管理
 """
+import re
 import urllib.parse
 from loguru import logger
 from sqlalchemy import text
@@ -13,8 +14,10 @@ from .config import settings
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
-    poolclass=NullPool,
     future=True,
+    pool_size=10,
+    max_overflow=20,
+    pool_recycle=1800,
     pool_pre_ping=True,
 )
 
@@ -39,8 +42,18 @@ async def get_db():
             raise
 
 
+_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _validate_db_name(name: str) -> None:
+    """校验数据库名仅含合法标识符字符，防止拼接到 CREATE DATABASE 时被注入"""
+    if not name or not _DB_NAME_RE.fullmatch(name):
+        raise ValueError(f"非法数据库名: {name!r}（仅允许字母、数字、下划线）")
+
+
 async def ensure_database_exists():
     """检查目标数据库是否存在，不存在则自动创建"""
+    _validate_db_name(settings.DB_NAME)
     encoded_password = urllib.parse.quote_plus(settings.DB_PASSWORD)
     server_url = (
         f"mysql+aiomysql://{settings.DB_USER}:{encoded_password}"
@@ -76,16 +89,8 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    # 兼容老库：Base.metadata.create_all 不会 ALTER 已存在的 users 表加列
-    # 用 MySQL 8.0 原生支持的 IF NOT EXISTS 做幂等 schema 升级
-    async with engine.begin() as conn:
-        try:
-            await conn.execute(text(
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
-                "must_change_password TINYINT(1) NOT NULL DEFAULT 0"
-            ))
-        except Exception:
-            pass
+    # 兼容老库：Base.metadata.create_all 不会 ALTER 已存在的表补列，
+    # 统一走 information_schema 判断后 ADD COLUMN（MySQL 8 不支持 ADD COLUMN IF NOT EXISTS）
 
     # 兼容老库：meetings 的长文本列从 TEXT(65535 字节) 升级为 LONGTEXT
     await _upgrade_meeting_text_columns()
@@ -93,19 +98,26 @@ async def init_db():
     # 兼容老库：OA 登录引入的 users 表新列
     await _upgrade_user_oa_columns()
 
+    # 兼容老库：meetings 表加归属账号列（数据隔离用）
+    await _upgrade_meeting_owner_column()
+
     # seed 默认管理员
     await _seed_default_admin()
 
 
-# OA 登录引入的 users 表新列：{列名: 完整列定义}
-_USER_OA_COLUMNS = {
+# 后续版本给 users 表追加的列：{列名: 完整列定义}
+_USER_EXTRA_COLUMNS = {
     "auth_source": "VARCHAR(20) NOT NULL DEFAULT 'local' COMMENT '账号来源：local/oa'",
     "job_title": "VARCHAR(64) NULL COMMENT '岗位'",
 }
 
 
 async def _upgrade_user_oa_columns():
-    """给已存在的 users 表补上 OA 登录需要的新列（幂等）"""
+    """给已存在的 users 表补上后续版本新增的列（幂等）
+
+    注意：MySQL 8 不支持 `ADD COLUMN IF NOT EXISTS`，必须查 information_schema
+    后再执行普通 ADD COLUMN，否则语句 1064 报错、老库会一直缺列。
+    """
     try:
         async with engine.begin() as conn:
             existing = {
@@ -116,21 +128,73 @@ async def _upgrade_user_oa_columns():
                     ))
                 ).all()
             }
-            for column, ddl in _USER_OA_COLUMNS.items():
+            for column, ddl in _USER_EXTRA_COLUMNS.items():
                 if column in existing:
                     continue
                 await conn.execute(text(f"ALTER TABLE `users` ADD COLUMN `{column}` {ddl}"))
                 logger.info(f"users.{column} 已添加")
-            # OA 账号不存本地密码，放宽 NOT NULL 约束以便存空串
-            await conn.execute(text(
-                "ALTER TABLE `users` MODIFY COLUMN `password_hash` VARCHAR(255) NOT NULL DEFAULT ''"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE `users` MODIFY COLUMN `salt` VARCHAR(64) NOT NULL DEFAULT ''"
-            ))
     except Exception as e:
         # 升级失败不阻断启动（OA 登录会不可用，但本地账号仍可用）
-        logger.warning(f"升级 users 表 OA 相关列失败: {e}")
+        logger.warning(f"升级 users 表新增列失败: {e}")
+
+
+async def _upgrade_meeting_owner_column():
+    """给已存在的 meetings 表补上 owner_loginid 列，并把历史数据回填给默认管理员
+
+    背景：会议数据按创建人隔离（普通用户只看自己的，管理员看全部）。
+    老库里已有会议没有归属信息，若留空则谁都看不到（孤儿数据），
+    因此统一回填给 .env 里配置的默认管理员账号 —— 管理员仍可访问，
+    普通用户不会误看到他人历史数据。
+
+    幂等：列已存在则跳过 ADD；回填只处理 owner_loginid 为 NULL 的行。
+    """
+    try:
+        async with engine.begin() as conn:
+            existing = {
+                r[0] for r in (
+                    await conn.execute(text(
+                        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'meetings'"
+                    ))
+                ).all()
+            }
+            if "owner_loginid" not in existing:
+                await conn.execute(text(
+                    "ALTER TABLE `meetings` ADD COLUMN `owner_loginid` "
+                    "VARCHAR(50) NULL COMMENT '归属账号 loginid'"
+                ))
+                logger.info("meetings.owner_loginid 已添加")
+
+            # 索引单独判断（列已存在但索引缺失的情况也要补上）
+            indexes = {
+                r[0] for r in (
+                    await conn.execute(text(
+                        "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'meetings'"
+                    ))
+                ).all()
+            }
+            if "ix_meetings_owner_loginid" not in indexes:
+                await conn.execute(text(
+                    "ALTER TABLE `meetings` ADD INDEX `ix_meetings_owner_loginid` "
+                    "(`owner_loginid`)"
+                ))
+                logger.info("meetings.owner_loginid 索引已添加")
+
+            # 历史数据回填给默认管理员（只处理 NULL 的行，重复执行不会误改）
+            result = await conn.execute(
+                text("UPDATE `meetings` SET `owner_loginid` = :admin "
+                     "WHERE `owner_loginid` IS NULL OR `owner_loginid` = ''"),
+                {"admin": settings.DEFAULT_ADMIN_USER},
+            )
+            if result.rowcount:
+                logger.info(
+                    f"已把 {result.rowcount} 条历史会议的归属回填给 {settings.DEFAULT_ADMIN_USER}"
+                )
+    except Exception as e:
+        # 归属列/回填是关键升级步骤，失败必须暴露出来，不能假装启动成功
+        logger.error(f"升级 meetings.owner_loginid 失败: {e}", exc_info=True)
+        raise
 
 
 # 需要升级为 LONGTEXT 的列：{列名: 完整列定义}
@@ -176,10 +240,9 @@ async def _seed_default_admin():
     管理员的登录信息以 .env（DEFAULT_ADMIN_USER / DEFAULT_ADMIN_PASSWORD / DEFAULT_ADMIN_NAME）
     为唯一来源，每次启动都会对齐：
 
-    1. users 表为空 → 创建管理员（首次登录强制改密）
+    1. users 表为空 → 创建管理员
     2. 管理员账号已存在 → 密码与 .env 不一致时，按 .env 重置密码
-       （运维改 .env 后重启即生效；界面上改的密码会在下次重启被 .env 覆盖 —— 这是
-        「凭据统一由部署配置管理」的刻意设计）
+       （运维改 .env 后重启即生效）
        is_admin 不动，避免覆盖运维手动做的降权操作
     """
     from backend.core.config import settings
@@ -203,12 +266,11 @@ async def _seed_default_admin():
                 job_title="管理员",
                 auth_source="local",
                 is_admin=True,
-                must_change_password=True,  # seed 出来的账号必须先改密才能进系统
             )
             session.add(admin)
             await session.commit()
             logger.info(
-                f"已创建默认管理员账号: {settings.DEFAULT_ADMIN_USER}（首次登录会被强制改密）"
+                f"已创建默认管理员账号: {settings.DEFAULT_ADMIN_USER}"
             )
             return
 
@@ -248,5 +310,5 @@ async def _seed_default_admin():
         await session.commit()
         logger.warning(
             f"管理员账号 {admin.loginid} 的密码与 .env 中 DEFAULT_ADMIN_PASSWORD 不一致，"
-            f"已按 .env 重置（若此前在界面上改过密码，此处会被覆盖）"
+            f"已按 .env 重置"
         )

@@ -136,13 +136,11 @@ function statusTagType(s) {
 async function loadData() {
   loading.value = true
   try {
-    const res = await api.meeting.list({ page: 1, page_size: 5 })
-    recent.value = res.items || []
+    // 单次请求同时满足最近会议与统计，避免重复拉取
+    const res = await api.meeting.list({ page: 1, page_size: 100 })
+    const all = res.items || []
+    recent.value = all.slice(0, 5)
     stats.total = res.total || 0
-
-    // 简单遍历统计（量级小到分页全部拉一次也行，先用前 100 条做近似）
-    const fullRes = await api.meeting.list({ page: 1, page_size: 100 })
-    const all = fullRes.items || []
     stats.ready = all.filter(x => x.status === 'ready').length
     stats.failed = all.filter(x =>
       ['failed', 'transcribe_failed', 'upload_failed'].includes(x.status)

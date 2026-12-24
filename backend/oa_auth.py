@@ -118,12 +118,15 @@ async def oa_login_with_password(loginid: str, password: str) -> Tuple[bool, Opt
         logger.warning(f"[OA] 登录接口请求失败: {e}")
         return False, None, f"OA 登录接口请求失败: {e}"
 
-    # checkLogin 成功时返回 loginstatus="true" 或 msgcode="0" 或 code="1"
-    login_ok = (
-        str(result.get("loginstatus")).lower() == "true"
-        or str(result.get("msgcode")) == "0"
-        or str(result.get("code")) == "1"
-    )
+    # 响应包含 loginstatus 时以它为准（避免 code="1" 在登录失败时仍误放行）；
+    # 仅在缺少 loginstatus 的旧响应上回退到 msgcode/code 兼容判断。
+    if "loginstatus" in result:
+        login_ok = str(result.get("loginstatus")).lower() == "true"
+    else:
+        login_ok = (
+            str(result.get("msgcode")) == "0"
+            or str(result.get("code")) == "1"
+        )
     if not login_ok:
         msg = result.get("msg") or result.get("message") or "账号或密码错误"
         return False, None, msg

@@ -105,7 +105,7 @@ async def generate_minutes(
         f"模板长度={len(filled_template)}, 转写长度={len(transcript)}"
     )
 
-    # 2. 调用 LLM（关掉 thinking 让输出更聚焦，与 streamlit_app.py:186 行为一致）
+    # 2. 调用 LLM（是否开启 thinking 由系统设置 LLM_ENABLE_THINKING 决定）
     system_message, user_prompt = await build_minutes_prompt(
         meeting_time=meeting_time,
         meeting_topic=meeting_topic,
@@ -120,7 +120,6 @@ async def generate_minutes(
         prompt=user_prompt,
         system_message=system_message,
         max_tokens=max_tokens,
-        chat_template_kwargs={"enable_thinking": False},
     )
 
     logger.info(f"会议纪要生成完成: length={len(content)}")
@@ -137,6 +136,18 @@ async def test_llm_connection(
     """测试 LLM 连接是否可用"""
     import httpx
     import time
+
+    # SSRF 防护：测试接口会由服务端发起请求，必须校验目标 URL
+    try:
+        from backend.core.url_safety import (
+            UnsafeURLError,
+            assert_safe_http_url_async,
+        )
+        await assert_safe_http_url_async(
+            api_endpoint, allow_private=settings.ALLOW_INTERNAL_SERVICE_URLS
+        )
+    except UnsafeURLError as e:
+        return {"success": False, "message": f"LLM API URL 不合法: {e}"}
 
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -184,7 +195,7 @@ async def test_llm_connection(
         return {"success": False, "message": f"连接失败: {str(e)}"}
 
 
-async def test_asr_connection(api_url: str) -> dict:
+async def test_asr_connection(api_url: str, api_key: str = "") -> dict:
     """测试 ASR 服务连通性（默认调用 /health）"""
     import httpx
     import time
@@ -195,17 +206,21 @@ async def test_asr_connection(api_url: str) -> dict:
     # SSRF 防护：与 settings 接口保持同一策略（调用方也可能漏校验，这里兜底）
     try:
         from backend.core.config import settings
-        from backend.core.url_safety import assert_safe_http_url, UnsafeURLError
-        assert_safe_http_url(api_url, allow_private=settings.ALLOW_INTERNAL_SERVICE_URLS)
+        from backend.core.url_safety import UnsafeURLError, assert_safe_http_url_async
+        await assert_safe_http_url_async(
+            api_url, allow_private=settings.ALLOW_INTERNAL_SERVICE_URLS
+        )
     except UnsafeURLError as e:
         return {"success": False, "message": f"ASR API URL 不合法: {e}"}
 
     health_url = api_url.rstrip("/") + "/health"
 
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
     start = time.time()
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            response = await client.get(health_url)
+            response = await client.get(health_url, headers=headers)
             elapsed_ms = int((time.time() - start) * 1000)
             response.raise_for_status()
             data = response.json()

@@ -54,11 +54,10 @@ class Settings(BaseSettings):
     ASR_API_KEY: str = ""
 
     # 是否允许 LLM / ASR 指向内网地址
-    # True  = 允许 RFC1918(10/8、172.16/12、192.168/16) 与 fc00::/7
-    #          （ASR/LLM 常部署在本机或内网，这是本项目的常态）
-    # False = 完全禁止所有内网地址
-    # 无论开关如何：回环(127/8、::1)、链路本地(169.254/16，含云元数据)、
-    #              非 http(s) 协议永远拒绝
+    # True  = 允许回环(127/8、::1)与 RFC1918(10/8、172.16/12、192.168/16)、fc00::/7
+    #          （ASR/LLM 常与后端同机或同网段，这是本项目常态）
+    # False = 完全禁止所有内网地址（LLM/ASR 在公网时用）
+    # 无论开关如何：链路本地(169.254/16，含云元数据)、非 http(s) 协议永远拒绝
     ALLOW_INTERNAL_SERVICE_URLS: bool = True
 
     # 会话配置
@@ -74,7 +73,7 @@ class Settings(BaseSettings):
 
     # OA 认证配置（留空则关闭 OA 登录，只走本地账号）
     OA_BASE_URL: str = ""          # OA 系统地址，如 http://oa.company.com:8000
-    OA_API_IDENTIFIER: str = ""    # OA 侧分配的应用标识
+    OA_API_IDENTIFIER: str = ""    # 预留：OA 侧应用标识，当前未使用（见 README 对齐说明）
     OA_TIMEOUT: int = 10           # OA 接口超时（秒）
 
     # 会议模板配置

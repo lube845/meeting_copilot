@@ -12,6 +12,9 @@
             <span class="meta-info">
                 创建：{{ formatDate(meeting.created_at) }}
               </span>
+            <span v-if="isAdmin && meeting.owner_loginid" class="meta-info">
+                归属人：{{ meeting.owner_loginid }}
+              </span>
           </div>
         </template>
       </el-page-header>
@@ -180,10 +183,14 @@ import { ElMessage } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
 import { renderMarkdown } from '@/utils/markdown'
 import { downloadFile } from '@/utils/docx'
+import { getUserInfo } from '@/utils/auth'
 import api from '@/api'
 
 const route = useRoute()
 const meetingId = computed(() => Number(route.params.id))
+
+// 管理员能看到归属人，普通用户只看到自己的会议
+const isAdmin = computed(() => !!getUserInfo()?.is_admin)
 
 const loading = ref(false)
 const meeting = ref(null)
@@ -193,8 +200,6 @@ const activeTab = ref('transcript')
 const generating = ref(false)
 const task = ref(null)
 const retrying = ref(false)
-
-let taskPollTimer = null
 
 const form = reactive({
   meeting_time: '',
@@ -245,45 +250,66 @@ const canGenerate = computed(() => {
   return Boolean(form.meeting_time && form.meeting_topic && form.template_key && transcript.value)
 })
 
+function resetForm() {
+  form.meeting_time = ''
+  form.meeting_topic = ''
+  form.meeting_agenda = ''
+  form.meeting_address = ''
+  form.speaker_names = []
+  form.speaker_titles = []
+  form.template_key = ''
+}
+
 async function loadData() {
+  const currentId = meetingId.value
   loading.value = true
   try {
-    meeting.value = await api.meeting.get(meetingId.value)
+    const m = await api.meeting.get(currentId)
+    if (currentId !== meetingId.value) return
+    meeting.value = m
 
-    // 同步已填字段
-    if (meeting.value.meeting_time) form.meeting_time = meeting.value.meeting_time
-    if (meeting.value.meeting_topic) form.meeting_topic = meeting.value.meeting_topic
-    if (meeting.value.meeting_agenda) form.meeting_agenda = meeting.value.meeting_agenda
-    if (meeting.value.meeting_address) form.meeting_address = meeting.value.meeting_address
-    if (meeting.value.speaker_names) form.speaker_names = [...meeting.value.speaker_names]
-    if (meeting.value.speaker_titles) form.speaker_titles = [...meeting.value.speaker_titles]
-    if (meeting.value.template_key) form.template_key = meeting.value.template_key
+    // 无条件同步，避免路由切换后残留上一场会议的数据
+    form.meeting_time = m.meeting_time || ''
+    form.meeting_topic = m.meeting_topic || ''
+    form.meeting_agenda = m.meeting_agenda || ''
+    form.meeting_address = m.meeting_address || ''
+    const cnt = Number(m.speaker_cnt) || 0
+    const names = Array.isArray(m.speaker_names) ? m.speaker_names : []
+    const titles = Array.isArray(m.speaker_titles) ? m.speaker_titles : []
+    form.speaker_names = Array.from({ length: cnt }, (_, i) => names[i] || '')
+    form.speaker_titles = Array.from({ length: cnt }, (_, i) => titles[i] || '')
+    form.template_key = m.template_key || ''
 
     // 拉取转写
     try {
-      const tr = await api.transcript.get(meetingId.value)
+      const tr = await api.transcript.get(currentId, { silent: true })
+      if (currentId !== meetingId.value) return
       transcript.value = tr.transcript_markdown || ''
     } catch (e) {
+      if (currentId === meetingId.value) transcript.value = ''
       console.error('加载转写失败', e)
     }
 
-    // 若当前处于转写中，自动启动任务轮询
-    const s = meeting.value.status
-    if (s === 'transcribing' || s === 'uploaded') {
-      // 先取一下 task 状态，如果还有 PENDING/RUNNING/RETRY 才轮询
-      try {
-        const t = await api.meeting.getTask(meetingId.value)
-        task.value = t
-        if (t && (t.status === 'pending' || t.status === 'running' || t.status === 'retry')) {
-          startTaskPolling()
-        }
-      } catch {}
+    // 始终查询最新任务：如果仍在排队/执行/重试，按任务类型恢复轮询（含生成纪要）
+    try {
+      const t = await api.meeting.getTask(currentId, { silent: true })
+      if (currentId !== meetingId.value) return
+      task.value = t && t.status !== 'none' ? t : null
+      if (t && ['pending', 'running', 'retry'].includes(t.status)) {
+        const purpose = t.type === 'transcribe' ? 'transcribe' : 'minutes'
+        if (purpose === 'minutes') activeTab.value = 'minutes'
+        startTaskPolling(purpose)
+      }
+    } catch (e) {
+      if (currentId === meetingId.value) task.value = null
+      console.error('加载任务状态失败', e)
     }
   } catch (e) {
+    if (currentId !== meetingId.value) return
     console.error('加载会议失败', e)
-    ElMessage.error('会议不存在或加载失败')
+    if (!e?._mcToastShown) ElMessage.error('会议不存在或加载失败')
   } finally {
-    loading.value = false
+    if (currentId === meetingId.value) loading.value = false
   }
 }
 
@@ -307,20 +333,32 @@ async function handleGenerate() {
   }
   generating.value = true
   try {
+    const speakerCount = Number(meeting.value?.speaker_cnt) || 0
+    // 规范化为长度为 speaker_cnt 的致密字符串数组，绝不发送 undefined / null
+    const speaker_names = Array.from(
+      { length: speakerCount },
+      (_, i) => form.speaker_names[i] || ''
+    )
+    const speaker_titles = Array.from(
+      { length: speakerCount },
+      (_, i) => form.speaker_titles[i] || ''
+    )
     await api.meeting.generateMinutes(meetingId.value, {
       meeting_time: form.meeting_time,
       meeting_topic: form.meeting_topic,
       meeting_agenda: form.meeting_agenda,
       meeting_address: form.meeting_address,
-      speaker_names: form.speaker_names,
-      speaker_titles: form.speaker_titles,
+      speaker_names,
+      speaker_titles,
       template_key: form.template_key,
     })
     ElMessage.info('已入队，开始生成会议纪要...')
     activeTab.value = 'minutes'
     startTaskPolling()
   } catch (e) {
-    ElMessage.error('入队失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('入队失败：' + (e?.response?.data?.detail || e.message))
+    }
   } finally {
     generating.value = false
   }
@@ -329,24 +367,19 @@ async function handleGenerate() {
 async function handleRetryTranscribe() {
   retrying.value = true
   try {
-    // 复用 upload 文件重新入队：先看 meeting 是否还有 oss_object_key
-    if (!meeting.value?.oss_object_key) {
+    // 复用已上传的音频重新入队「转写」任务（不是生成纪要）
+    if (meeting.value?.has_audio === false) {
       ElMessage.error('音频文件已丢失，请重新上传')
       return
     }
-    await api.meeting.generateMinutes(meetingId.value, {
-      meeting_time: form.meeting_time || meeting.value.meeting_time || '',
-      meeting_topic: form.meeting_topic || meeting.value.meeting_topic || '',
-      meeting_agenda: form.meeting_agenda || meeting.value.meeting_agenda || '',
-      meeting_address: form.meeting_address || meeting.value.meeting_address || '',
-      speaker_names: form.speaker_names.length ? form.speaker_names : (meeting.value.speaker_names || []),
-      speaker_titles: form.speaker_titles.length ? form.speaker_titles : (meeting.value.speaker_titles || []),
-      template_key: form.template_key || meeting.value.template_key || '标准会议纪要',
-    })
-    ElMessage.success('已重新提交')
-    startTaskPolling()
+    await api.meeting.retranscribe(meetingId.value)
+    ElMessage.success('已重新提交转写')
+    activeTab.value = 'transcript'
+    startTaskPolling('transcribe')
   } catch (e) {
-    ElMessage.error('重试失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('重试失败：' + (e?.response?.data?.detail || e.message))
+    }
   } finally {
     retrying.value = false
   }
@@ -358,53 +391,88 @@ async function handleDownload() {
     const baseName = (meeting.value.file_name || 'meeting').replace(/\.[^.]+$/, '')
     downloadFile(blob, `会议纪要_${baseName}.docx`)
   } catch (e) {
-    ElMessage.error('下载失败：' + (e?.response?.data?.detail || e.message))
+    if (!e?._mcToastShown) {
+      ElMessage.error('下载失败：' + (e?.response?.data?.detail || e.message))
+    }
   }
 }
 
-function startTaskPolling() {
+let taskPollTimer = null
+let taskPollToken = 0
+
+function startTaskPolling(purpose = 'minutes') {
   stopTaskPolling()
+  const token = ++taskPollToken
+  const currentId = meetingId.value
   let ticks = 0
-  const MAX_TICKS = 300  // 2s × 300 = 10 分钟上限
-  taskPollTimer = setInterval(async () => {
+  // 转写最长等 30 分钟（与后端 ASR 超时一致），纪要 15 分钟
+  const maxMinutes = purpose === 'transcribe' ? 30 : 15
+  const MAX_TICKS = maxMinutes * 30  // 2s 一次
+
+  const tick = async () => {
+    if (token !== taskPollToken) return
+    taskPollTimer = null
     ticks++
+    let finished = false
     try {
       const [t, m] = await Promise.all([
-        api.meeting.getTask(meetingId.value).catch(() => null),
-        api.meeting.get(meetingId.value),
+        api.meeting.getTask(currentId, { silent: true }).catch(() => null),
+        api.meeting.get(currentId, { silent: true }),
       ])
+      if (token !== taskPollToken) return
       task.value = t
       meeting.value = m
       // 任务完成（成功或失败）→ 停轮询
       if (t && (t.status === 'success' || t.status === 'failed')) {
-        if (t.status === 'success') {
-          ElMessage.success('会议纪要生成完成！')
-          activeTab.value = 'minutes'
-        } else {
-          ElMessage.error('生成失败：' + (t.error_message || ''))
-        }
+        finished = true
         stopTaskPolling()
+        if (t.status === 'success') {
+          if (purpose === 'transcribe') {
+            ElMessage.success('转写完成！')
+            activeTab.value = 'transcript'
+          } else {
+            ElMessage.success('会议纪要生成完成！')
+            activeTab.value = 'minutes'
+          }
+        } else {
+          const label = purpose === 'transcribe' ? '转写失败' : '生成失败'
+          ElMessage.error(label + '：' + (t.error_message || ''))
+        }
         // 重新拉一次完整数据
         loadData()
+        return
       }
     } catch (e) {
       console.error('task poll error', e)
     }
+    if (finished || token !== taskPollToken) return
     if (ticks >= MAX_TICKS) {
       stopTaskPolling()
-      ElMessage.warning('生成超时，请稍后查看')
+      ElMessage.warning('处理超时，请稍后查看')
+      return
     }
-  }, 2000)
+    // 当前请求 settle 后再安排下一次，避免请求堆叠/泄漏
+    taskPollTimer = setTimeout(tick, 2000)
+  }
+
+  taskPollTimer = setTimeout(tick, 2000)
 }
 
 function stopTaskPolling() {
-  if (taskPollTimer) {
-    clearInterval(taskPollTimer)
+  taskPollToken++
+  if (taskPollTimer !== null) {
+    clearTimeout(taskPollTimer)
     taskPollTimer = null
   }
 }
 
 watch(meetingId, () => {
+  stopTaskPolling()
+  resetForm()
+  transcript.value = ''
+  task.value = null
+  meeting.value = null
+  activeTab.value = 'transcript'
   loadData()
 })
 

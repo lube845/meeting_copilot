@@ -1,6 +1,7 @@
 """
 对象存储服务 (MinIO)
 """
+import re
 import uuid
 from datetime import timedelta
 from typing import Optional
@@ -37,10 +38,15 @@ class OSSService:
             raise Exception(f"初始化存储桶失败: {str(e)}")
 
     def generate_object_key(self, filename: str) -> str:
-        """生成对象存储键"""
-        ext = filename.rsplit(".", 1)[-1] if "." in filename else ""
+        """生成对象存储键（扩展名仅保留安全字母数字，最长 16 字符）"""
+        ext = ""
+        if filename and "." in filename:
+            raw_ext = filename.rsplit(".", 1)[-1]
+            ext = re.sub(r"[^A-Za-z0-9]", "", raw_ext)[:16]
         unique_id = uuid.uuid4().hex
-        return f"meetings/{unique_id}.{ext}"
+        if ext:
+            return f"meetings/{unique_id}.{ext}"
+        return f"meetings/{unique_id}"
 
     async def upload_file(
         self,
@@ -60,6 +66,37 @@ class OSSService:
                     object_key,
                     data_stream,
                     length=len(file_data),
+                    content_type=content_type,
+                )
+                return True
+            except S3Error as e:
+                raise Exception(f"上传文件失败: {str(e)}")
+
+        return await asyncio.to_thread(_do_upload)
+
+    async def upload_stream(
+        self,
+        file_obj,
+        object_key: str,
+        length: int,
+        content_type: str = "audio/mpeg",
+    ) -> bool:
+        """从可读文件对象流式上传，不把整个文件读进内存
+
+        Args:
+            file_obj: 支持 seek/read 的文件对象（如 Starlette UploadFile.file）
+            length: 文件总字节数（已知，minio 按此长度读取）
+        """
+        import asyncio
+
+        def _do_upload():
+            try:
+                file_obj.seek(0)
+                self.client.put_object(
+                    self.bucket,
+                    object_key,
+                    file_obj,
+                    length=length,
                     content_type=content_type,
                 )
                 return True
@@ -91,9 +128,9 @@ class OSSService:
 
         return await asyncio.to_thread(_do_get_url)
 
-    def get_stream_url(self, object_key: str, bucket: str = None) -> str:
-        """获取流式播放URL"""
-        return self.get_presigned_url(object_key, bucket, expires=3600)
+    async def get_stream_url(self, object_key: str, bucket: str = None) -> str:
+        """获取流式播放URL（异步）"""
+        return await self.get_presigned_url(object_key, bucket, expires=3600)
 
     async def delete_file(self, object_key: str, bucket: str = None) -> bool:
         """删除文件（异步）"""
@@ -137,14 +174,76 @@ class OSSService:
         import asyncio
 
         def _do_get():
+            response = None
             try:
                 _bucket = bucket if bucket is not None else self.bucket
                 response = self.client.get_object(_bucket, object_key)
                 return response.read()
             except S3Error as e:
                 raise Exception(f"下载文件失败: {str(e)}")
+            finally:
+                if response is not None:
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                    try:
+                        response.release_conn()
+                    except Exception:
+                        pass
 
         return await asyncio.to_thread(_do_get)
+
+    async def download_to_file(
+        self, object_key: str, bucket: str = None, suffix: str = ""
+    ) -> str:
+        """流式下载对象到临时文件，返回临时文件路径（调用方负责删除）
+
+        避免把大音频完整读进内存；response 在 finally 中统一关闭并释放连接。
+        """
+        import asyncio
+        import os
+        import shutil
+        import tempfile
+
+        def _do_download():
+            _bucket = bucket if bucket is not None else self.bucket
+            response = None
+            tmp_path = None
+            try:
+                response = self.client.get_object(_bucket, object_key)
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix="meeting_audio_", suffix=suffix or ".bin"
+                )
+                with os.fdopen(fd, "wb") as f:
+                    shutil.copyfileobj(response, f, length=1024 * 1024)
+                return tmp_path
+            except S3Error as e:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise Exception(f"下载文件失败: {str(e)}")
+            except Exception:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if response is not None:
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                    try:
+                        response.release_conn()
+                    except Exception:
+                        pass
+
+        return await asyncio.to_thread(_do_download)
 
 
 oss_service = OSSService()

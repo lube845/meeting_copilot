@@ -131,7 +131,7 @@ async def test_llm_connection(
     api_key: str,
     model: str,
     temperature: float = 0.1,
-    max_tokens: int = 64,
+    max_tokens: int = 10000,
     reasoning_effort: str = "",
     enable_thinking: bool = False,
 ) -> dict:

@@ -373,7 +373,7 @@ class TestLlmConnectionTests(unittest.TestCase):
 
         self.assertTrue(result["success"])
         self.assertEqual(captured["payload"]["reasoning_effort"], "max")
-        self.assertGreaterEqual(captured["payload"]["max_tokens"], 1024)
+        self.assertEqual(captured["payload"]["max_tokens"], 10000)
         self.assertTrue(result["reply_preview"].startswith("[reasoning_content] "))
         self.assertIn("先比较两个数的大小", result["reply_preview"])
 

@@ -37,6 +37,25 @@
           <el-switch v-model="llmForm.enable_thinking" />
           <span class="form-tip">开启后模型先输出思考过程</span>
         </el-form-item>
+        <el-form-item label="推理强度">
+          <el-select
+            v-model="llmForm.reasoning_effort"
+            clearable
+            filterable
+            allow-create
+            default-first-option
+            placeholder="留空表示不传 reasoning_effort"
+            style="width: 240px"
+          >
+            <el-option label="low" value="low" />
+            <el-option label="medium" value="medium" />
+            <el-option label="high" value="high" />
+            <el-option label="max" value="max" />
+          </el-select>
+          <span class="form-tip">
+            如 DeepSeek-V4 等支持 reasoning_effort 的模型使用；设置后将发送 reasoning_effort 而非 chat_template_kwargs
+          </span>
+        </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="savingLlm" @click="handleSaveLlm">
             <el-icon><Save /></el-icon>
@@ -121,6 +140,7 @@ const llmForm = reactive({
   temperature: 0.1,
   max_tokens: 16384,
   enable_thinking: false,
+  reasoning_effort: '',
 })
 
 const asrForm = reactive({
@@ -150,6 +170,7 @@ async function loadData() {
       temperature: llm.temperature ?? 0.1,
       max_tokens: llm.max_tokens ?? 16384,
       enable_thinking: !!llm.enable_thinking,
+      reasoning_effort: llm.reasoning_effort || '',
     })
     Object.assign(asrForm, {
       api_url: asr.api_url || '',
@@ -172,6 +193,7 @@ async function handleSaveLlm() {
       temperature: llmForm.temperature,
       max_tokens: llmForm.max_tokens,
       enable_thinking: llmForm.enable_thinking,
+      reasoning_effort: (llmForm.reasoning_effort || '').trim(),
     })
     ElMessage.success('LLM 配置已保存')
   } catch (e) {
@@ -190,6 +212,8 @@ async function handleTestLlm() {
       api_key: llmForm.api_key,
       model: llmForm.model,
       temperature: llmForm.temperature,
+      enable_thinking: llmForm.enable_thinking,
+      reasoning_effort: (llmForm.reasoning_effort || '').trim(),
     })
   } catch (e) {
     llmTestResult.value = { success: false, message: e?.response?.data?.detail || e.message }

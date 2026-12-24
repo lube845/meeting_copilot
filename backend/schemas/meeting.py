@@ -126,6 +126,7 @@ class LLMConfigRequest(BaseModel):
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     enable_thinking: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
 
 
 class LLMConfigResponse(BaseModel):
@@ -135,6 +136,7 @@ class LLMConfigResponse(BaseModel):
     temperature: float = 0.1
     max_tokens: int = 16384
     enable_thinking: bool = False
+    reasoning_effort: Optional[str] = ""
 
 
 class ASRConfigRequest(BaseModel):

@@ -99,6 +99,11 @@ class ConfigService:
             "api_endpoint": settings_dict.get("LLM_API_ENDPOINT") or default_settings.LLM_API_ENDPOINT,
             "temperature": float(settings_dict.get("LLM_TEMPERATURE") or default_settings.LLM_TEMPERATURE),
             "max_tokens": int(settings_dict.get("LLM_MAX_TOKENS") or default_settings.LLM_MAX_TOKENS),
+            "reasoning_effort": (
+                settings_dict.get("LLM_REASONING_EFFORT")
+                or default_settings.LLM_REASONING_EFFORT
+                or ""
+            ).strip(),
             "enable_thinking": (
                 (settings_dict.get("LLM_ENABLE_THINKING") or "false").strip().lower() == "true"
             ),

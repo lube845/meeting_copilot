@@ -87,10 +87,16 @@ class LLMService:
             "stream": False,
         }
 
-        # 可选：透传 chat_template_kwargs（如 enable_thinking）
+        # 推理强度：非空时透传 reasoning_effort，避免严格网关拒绝 chat_template_kwargs；
+        # 调用方显式传入 chat_template_kwargs 时仍尊重调用方。
+        reasoning_effort = (self._config.get("reasoning_effort") or "").strip()
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+
+        # 可选：透传 chat_template_kwargs（如 enable_thinking），兼容 Qwen3 等模型
         if chat_template_kwargs is not None:
             payload["chat_template_kwargs"] = chat_template_kwargs
-        else:
+        elif not reasoning_effort:
             enable_thinking = self._config.get("enable_thinking", False)
             payload["chat_template_kwargs"] = {
                 "enable_thinking": enable_thinking,
@@ -116,7 +122,7 @@ class LLMService:
                         raise Exception(f"LLM API 错误: {error_msg}")
 
                     message = result["choices"][0].get("message", {})
-                    content = message.get("content", "")
+                    content = message.get("content") or ""
 
                     content = strip_think(content)
                     if not content:

@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     LLM_API_ENDPOINT: str = ""
     LLM_TEMPERATURE: float = 0.1
     LLM_MAX_TOKENS: int = 16384
+    LLM_REASONING_EFFORT: str = ""  # 可选：low/medium/high/max；留空则不传 reasoning_effort
     LLM_TIMEOUT: int = 900        # 单次 LLM 请求超时（秒）；长会议纪要生成需要较长时间
     LLM_MAX_RETRIES: int = 2      # 单次 LLM 请求内部的失败重试次数
 

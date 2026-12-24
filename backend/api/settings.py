@@ -69,6 +69,7 @@ async def get_llm_config():
         temperature=cfg.get("temperature", 0.1),
         max_tokens=cfg.get("max_tokens", 16384),
         enable_thinking=cfg.get("enable_thinking", False),
+        reasoning_effort=cfg.get("reasoning_effort", ""),
     )
 
 
@@ -90,6 +91,8 @@ async def update_llm_config(body: LLMConfigRequest):
         updates.append(("LLM_MAX_TOKENS", str(body.max_tokens), False))
     if body.enable_thinking is not None:
         updates.append(("LLM_ENABLE_THINKING", "true" if body.enable_thinking else "false", False))
+    if body.reasoning_effort is not None:
+        updates.append(("LLM_REASONING_EFFORT", body.reasoning_effort.strip(), False))
 
     for key, value, is_secret in updates:
         await config_service.upsert_setting(key, value, is_secret=is_secret)
@@ -109,6 +112,16 @@ async def test_llm(body: LLMConfigRequest):
     api_key = body.api_key if body.api_key and body.api_key != "***" else cfg.get("api_key", "")
     model = body.model or cfg.get("model", "")
     temperature = body.temperature if body.temperature is not None else cfg.get("temperature", 0.1)
+    reasoning_effort = (
+        body.reasoning_effort
+        if body.reasoning_effort is not None
+        else cfg.get("reasoning_effort", "")
+    )
+    enable_thinking = (
+        body.enable_thinking
+        if body.enable_thinking is not None
+        else cfg.get("enable_thinking", False)
+    )
 
     if not api_endpoint:
         raise HTTPException(status_code=400, detail="LLM API URL 未配置")
@@ -122,6 +135,8 @@ async def test_llm(body: LLMConfigRequest):
         api_key=api_key,
         model=model,
         temperature=temperature,
+        reasoning_effort=reasoning_effort or "",
+        enable_thinking=bool(enable_thinking),
     )
     return result
 

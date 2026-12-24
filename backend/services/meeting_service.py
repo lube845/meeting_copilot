@@ -132,6 +132,8 @@ async def test_llm_connection(
     model: str,
     temperature: float = 0.1,
     max_tokens: int = 64,
+    reasoning_effort: str = "",
+    enable_thinking: bool = False,
 ) -> dict:
     """测试 LLM 连接是否可用"""
     import httpx
@@ -153,13 +155,21 @@ async def test_llm_connection(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    reasoning_effort = (reasoning_effort or "").strip()
+    # 推理/思考模型会先消耗 token 思考，64 可能全部耗尽导致无回复
+    effective_max_tokens = (
+        max(max_tokens, 1024) if (reasoning_effort or enable_thinking) else max_tokens
+    )
+
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": "你好，请回复'连接成功'四个字。"}],
         "temperature": temperature,
-        "max_tokens": max_tokens,
+        "max_tokens": effective_max_tokens,
         "stream": False,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
 
     start = time.time()
     # 连接测试走同步 HTTP，超时封顶 60s（不能超过 nginx proxy_read_timeout）
@@ -172,12 +182,22 @@ async def test_llm_connection(
             result = response.json()
 
             if result.get("choices"):
-                content = result["choices"][0].get("message", {}).get("content", "")
+                message = result["choices"][0].get("message", {}) or {}
+                content = message.get("content") or ""
+                if content:
+                    reply_preview = content[:200]
+                else:
+                    reasoning_content = message.get("reasoning_content") or ""
+                    reply_preview = (
+                        f"[reasoning_content] {reasoning_content[:200]}"
+                        if reasoning_content
+                        else ""
+                    )
                 return {
                     "success": True,
                     "message": "LLM 连接测试成功",
                     "elapsed_ms": elapsed_ms,
-                    "reply_preview": content[:200],
+                    "reply_preview": reply_preview,
                 }
             return {
                 "success": False,

@@ -254,6 +254,46 @@ class LlmServiceTests(unittest.TestCase):
             asyncio.run(svc.call("hi"))
         self.assertEqual(captured["payload"]["temperature"], 0.25)
 
+    def test_reasoning_effort_sends_field_and_omits_chat_template_kwargs(self):
+        import backend.services.llm_service as llm_mod
+
+        svc = llm_mod.LLMService()
+        svc._config = {
+            "api_key": "k",
+            "model": "deepseek-v4-flash-0731",
+            "api_endpoint": "http://llm.example/v1",
+            "temperature": 0.1,
+            "max_tokens": 100,
+            "enable_thinking": True,
+            "reasoning_effort": "max",
+        }
+        captured = {}
+        with patch.object(llm_mod.httpx, "AsyncClient", self._fake_client(captured)):
+            out = asyncio.run(svc.call("hi"))
+        self.assertEqual(out, "ok")
+        self.assertEqual(captured["payload"]["reasoning_effort"], "max")
+        self.assertNotIn("chat_template_kwargs", captured["payload"])
+
+    def test_empty_reasoning_effort_keeps_chat_template_kwargs(self):
+        import backend.services.llm_service as llm_mod
+
+        svc = llm_mod.LLMService()
+        svc._config = {
+            "api_key": "k",
+            "model": "Qwen3-32B",
+            "api_endpoint": "http://llm.example/v1",
+            "temperature": 0.1,
+            "max_tokens": 100,
+            "enable_thinking": True,
+            "reasoning_effort": "",
+        }
+        captured = {}
+        with patch.object(llm_mod.httpx, "AsyncClient", self._fake_client(captured)):
+            asyncio.run(svc.call("hi"))
+        self.assertNotIn("reasoning_effort", captured["payload"])
+        self.assertIn("chat_template_kwargs", captured["payload"])
+        self.assertTrue(captured["payload"]["chat_template_kwargs"]["enable_thinking"])
+
     def test_generate_minutes_respects_enable_thinking_config(self):
         from backend.services import meeting_service
         import backend.services.llm_service as llm_mod
@@ -285,6 +325,57 @@ class LlmServiceTests(unittest.TestCase):
                 )
             )
         self.assertTrue(captured["payload"]["chat_template_kwargs"]["enable_thinking"])
+
+
+class TestLlmConnectionTests(unittest.TestCase):
+    def test_reasoning_effort_boosts_max_tokens_and_previews_reasoning_content(self):
+        from backend.services import meeting_service
+
+        captured = {}
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "先比较两个数的大小",
+                            }
+                        }
+                    ]
+                }
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                captured["payload"] = json
+                return FakeResp()
+
+        with patch("httpx.AsyncClient", lambda *a, **k: FakeClient()):
+            result = asyncio.run(
+                meeting_service.test_llm_connection(
+                    api_endpoint="http://127.0.0.1:6028/v1/chat/completions",
+                    api_key="k",
+                    model="deepseek-v4-flash-0731",
+                    temperature=0.1,
+                    reasoning_effort="max",
+                )
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(captured["payload"]["reasoning_effort"], "max")
+        self.assertGreaterEqual(captured["payload"]["max_tokens"], 1024)
+        self.assertTrue(result["reply_preview"].startswith("[reasoning_content] "))
+        self.assertIn("先比较两个数的大小", result["reply_preview"])
 
 
 class ConfigServiceTests(unittest.TestCase):

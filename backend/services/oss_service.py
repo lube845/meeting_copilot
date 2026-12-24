@@ -160,6 +160,45 @@ class OSSService:
         except S3Error as e:
             raise Exception(f"获取文件信息失败: {str(e)}")
 
+    async def stat_file(self, object_key: str, bucket: str = None) -> dict:
+        """获取文件元信息（异步：大小 / content_type 等）"""
+        import asyncio
+
+        def _do_stat():
+            try:
+                _bucket = bucket if bucket is not None else self.bucket
+                stat = self.client.stat_object(_bucket, object_key)
+                return {
+                    "size": stat.size,
+                    "content_type": stat.content_type,
+                    "etag": stat.etag,
+                    "last_modified": stat.last_modified,
+                }
+            except S3Error as e:
+                raise Exception(f"获取文件信息失败: {str(e)}")
+
+        return await asyncio.to_thread(_do_stat)
+
+    async def get_file_range(
+        self, object_key: str, offset: int, length: int, bucket: str = None
+    ):
+        """按字节范围获取对象流，返回 MinIO 响应对象
+
+        调用方负责在流式消费结束后 finally 中 close() + release_conn()。
+        """
+        import asyncio
+
+        def _do_get_range():
+            try:
+                _bucket = bucket if bucket is not None else self.bucket
+                return self.client.get_object(
+                    _bucket, object_key, offset=offset, length=length
+                )
+            except S3Error as e:
+                raise Exception(f"获取文件分片失败: {str(e)}")
+
+        return await asyncio.to_thread(_do_get_range)
+
     def check_file_exists(self, object_key: str, bucket: str = None) -> bool:
         """检查文件是否存在（同步）"""
         try:

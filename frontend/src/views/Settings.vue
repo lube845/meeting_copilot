@@ -122,14 +122,105 @@
         </el-form-item>
       </el-form>
     </el-card>
+
+    <!-- 存储与磁盘治理（仅管理员） -->
+    <el-card v-if="isAdmin" class="settings-card" v-loading="storageLoading">
+      <template #header>
+        <div class="card-header">
+          <span class="card-title">
+            <el-icon><HardDrive /></el-icon>
+            存储与磁盘治理
+          </span>
+          <el-tag size="small" type="info">原始音频清理</el-tag>
+        </div>
+      </template>
+
+      <div class="storage-summary">
+        <div class="storage-row">
+          <span class="storage-label">磁盘使用率</span>
+          <el-progress
+            :percentage="diskPercent"
+            :status="diskProgressStatus"
+            :stroke-width="14"
+            class="disk-progress"
+          />
+        </div>
+        <div class="storage-metrics">
+          <div class="metric">
+            <div class="metric-label">磁盘总量</div>
+            <div class="metric-value">{{ formatBytes(storageStats.disk_total_bytes) }}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">已使用</div>
+            <div class="metric-value">{{ formatBytes(storageStats.disk_used_bytes) }}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">可用空间</div>
+            <div class="metric-value">{{ formatBytes(storageStats.disk_free_bytes) }}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">已存音频</div>
+            <div class="metric-value">{{ storageStats.audio_file_count }} 个 / {{ formatBytes(storageStats.total_audio_bytes) }}</div>
+          </div>
+        </div>
+      </div>
+
+      <el-divider />
+
+      <el-form label-width="130px" size="default">
+        <el-form-item label="清理保留天数">
+          <el-input-number v-model="olderThanDays" :min="1" :max="3650" :step="1" />
+          <span class="form-tip">仅清理该天数之前、已完成转写/纪要的会议原音频</span>
+        </el-form-item>
+        <el-form-item>
+          <el-button :loading="previewingStorage" @click="handlePreviewCleanup">
+            <el-icon><Eye /></el-icon>
+            预览可清理项
+          </el-button>
+          <el-button
+            type="danger"
+            :loading="cleaningStorage"
+            @click="handleExecuteCleanup"
+          >
+            <el-icon><Trash2 /></el-icon>
+            执行清理
+          </el-button>
+          <el-button text @click="loadStorageStats">刷新统计</el-button>
+        </el-form-item>
+      </el-form>
+
+      <el-alert
+        v-if="lastCleanupResult"
+        :type="lastCleanupResult.dry_run ? 'info' : 'success'"
+        :closable="false"
+        show-icon
+        :title="lastCleanupResult.dry_run ? '清理预览结果' : '清理执行结果'"
+        class="cleanup-result"
+      >
+        <template #default>
+          <div>
+            {{ lastCleanupResult.dry_run ? '匹配到' : '已清理' }}
+            <strong>{{ lastCleanupResult.dry_run ? lastCleanupResult.matched_count : lastCleanupResult.deleted_count }}</strong>
+            个音频文件（匹配 {{ lastCleanupResult.matched_count }} 个），
+            {{ lastCleanupResult.dry_run ? '预计释放' : '实际释放' }}
+            <strong>{{ formatBytes(lastCleanupResult.freed_bytes) }}</strong>。
+            <template v-if="lastCleanupResult.dry_run">预览不会删除任何数据。</template>
+            <template v-else>转写全文和会议纪要保持不变。</template>
+          </div>
+        </template>
+      </el-alert>
+    </el-card>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Bot, Mic, Save, Plug } from 'lucide-vue-next'
+import { ref, reactive, computed, onMounted } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Bot, Mic, Save, Plug, HardDrive, Trash2, Eye } from 'lucide-vue-next'
 import api from '@/api'
+import { getUserInfo } from '@/utils/auth'
+
+const isAdmin = computed(() => !!getUserInfo()?.is_admin)
 
 const loading = ref(false)
 
@@ -155,6 +246,105 @@ const llmTestResult = ref(null)
 const savingAsr = ref(false)
 const testingAsr = ref(false)
 const asrTestResult = ref(null)
+
+const storageLoading = ref(false)
+const previewingStorage = ref(false)
+const cleaningStorage = ref(false)
+const olderThanDays = ref(30)
+const lastCleanupResult = ref(null)
+const storageStats = reactive({
+  audio_file_count: 0,
+  total_audio_bytes: 0,
+  disk_total_bytes: 0,
+  disk_used_bytes: 0,
+  disk_free_bytes: 0,
+  disk_used_percent: 0,
+})
+
+const diskPercent = computed(() => {
+  const p = Number(storageStats.disk_used_percent) || 0
+  return Math.min(100, Math.max(0, Math.round(p * 10) / 10))
+})
+
+const diskProgressStatus = computed(() => {
+  if (diskPercent.value >= 90) return 'exception'
+  if (diskPercent.value >= 75) return 'warning'
+  return 'success'
+})
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+async function loadStorageStats() {
+  if (!isAdmin.value) return
+  storageLoading.value = true
+  try {
+    const data = await api.storage.stats()
+    Object.assign(storageStats, data || {})
+  } catch (e) {
+    console.error('加载存储统计失败', e)
+  } finally {
+    storageLoading.value = false
+  }
+}
+
+async function handlePreviewCleanup() {
+  previewingStorage.value = true
+  try {
+    const res = await api.storage.cleanupAudio({
+      older_than_days: Number(olderThanDays.value) || 30,
+      dry_run: true,
+    })
+    lastCleanupResult.value = res
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('预览失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    previewingStorage.value = false
+  }
+}
+
+async function handleExecuteCleanup() {
+  const days = Number(olderThanDays.value) || 30
+  const previewText = lastCleanupResult.value && lastCleanupResult.value.dry_run
+    ? `预览匹配到 ${lastCleanupResult.value.matched_count} 个文件，预计释放 ${formatBytes(lastCleanupResult.value.freed_bytes)}。`
+    : ''
+  try {
+    await ElMessageBox.confirm(
+      `${previewText}确定清理 ${days} 天前的原始音频吗？删除后无法恢复，转写全文和会议纪要将保留。`,
+      '执行音频清理',
+      {
+        type: 'warning',
+        confirmButtonText: '确定清理',
+        cancelButtonText: '取消',
+      }
+    )
+  } catch {
+    return
+  }
+  cleaningStorage.value = true
+  try {
+    const res = await api.storage.cleanupAudio({
+      older_than_days: days,
+      dry_run: false,
+    })
+    lastCleanupResult.value = res
+    ElMessage.success(`已清理 ${res?.deleted_count ?? 0} 个音频文件`)
+    await loadStorageStats()
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('清理失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    cleaningStorage.value = false
+  }
+}
 
 async function loadData() {
   loading.value = true
@@ -254,6 +444,7 @@ async function handleTestAsr() {
 
 onMounted(() => {
   loadData()
+  loadStorageStats()
 })
 </script>
 
@@ -287,5 +478,59 @@ onMounted(() => {
   margin-left: 12px;
   font-size: 12px;
   color: var(--mc-muted);
+}
+
+.storage-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.storage-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.storage-label {
+  width: 96px;
+  font-size: 13px;
+  color: var(--mc-ink-soft);
+  flex-shrink: 0;
+}
+
+.disk-progress {
+  flex: 1;
+}
+
+.storage-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.metric {
+  padding: 12px;
+  border: 1px solid var(--mc-hairline);
+  border-radius: var(--mc-radius-sm);
+  background: var(--mc-paper);
+}
+
+.metric-label {
+  font-size: 12px;
+  color: var(--mc-muted);
+  margin-bottom: 6px;
+}
+
+.metric-value {
+  font-family: var(--mc-font-display);
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--mc-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.cleanup-result {
+  margin-top: 12px;
 }
 </style>

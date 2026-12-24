@@ -7,9 +7,13 @@
 """
 import asyncio
 import logging
+import shutil
+from datetime import timedelta
 
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Depends, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.services.config_service import config_service
 from backend.services.template_service import (
@@ -21,8 +25,13 @@ from backend.services.template_service import (
 from backend.services.meeting_service import test_llm_connection, test_asr_connection
 from backend.services.llm_service import llm_service
 from backend.services.asr_service import asr_service
+from backend.services.oss_service import oss_service
+from backend.services.audit_service import record_action
 from backend.core.config import settings
+from backend.core.database import get_db
+from backend.core.datetime_utils import get_current_time
 from backend.core.url_safety import assert_safe_http_url_async, UnsafeURLError
+from backend.models.meeting import Meeting, MeetingStatus
 from backend.schemas.meeting import (
     LLMConfigRequest,
     LLMConfigResponse,
@@ -33,7 +42,109 @@ from backend.schemas.meeting import (
 from backend.api.auth import get_current_user, require_admin
 
 router = APIRouter(prefix="/settings", tags=["settings"], dependencies=[Depends(get_current_user)])
+storage_router = APIRouter(
+    prefix="/admin/storage",
+    tags=["storage"],
+    dependencies=[Depends(require_admin)],
+)
 logger = logging.getLogger(__name__)
+
+
+class StorageCleanupRequest(BaseModel):
+    """清理较早会议原始音频的请求体"""
+    older_than_days: int = Field(30, ge=1)
+    dry_run: bool = True
+
+
+@storage_router.get("/stats")
+async def get_storage_stats(db: AsyncSession = Depends(get_db)):
+    """存储与磁盘占用概览（admin）"""
+    audio_cond = and_(
+        Meeting.oss_object_key.isnot(None),
+        Meeting.oss_object_key != "",
+    )
+    row = (await db.execute(
+        select(
+            func.count(Meeting.id),
+            func.coalesce(func.sum(Meeting.file_size), 0),
+        ).where(audio_cond)
+    )).one()
+    audio_file_count, total_audio_bytes = row
+
+    usage = shutil.disk_usage("/workspace")
+    used_percent = round(usage.used / usage.total * 100, 1) if usage.total else 0.0
+    return {
+        "audio_file_count": int(audio_file_count or 0),
+        "total_audio_bytes": int(total_audio_bytes or 0),
+        "disk_total_bytes": int(usage.total),
+        "disk_used_bytes": int(usage.used),
+        "disk_free_bytes": int(usage.free),
+        "disk_used_percent": used_percent,
+    }
+
+
+@storage_router.post("/cleanup-audio")
+async def cleanup_audio(
+    body: StorageCleanupRequest,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(require_admin),
+):
+    """清理指定天数前已完成/已转写会议的原始音频（admin）
+
+    dry_run=True 仅统计，不删除对象与数据库引用。
+    """
+    cutoff = get_current_time() - timedelta(days=body.older_than_days)
+    stmt = select(Meeting).where(
+        Meeting.oss_object_key.isnot(None),
+        Meeting.oss_object_key != "",
+        Meeting.status.in_([MeetingStatus.READY, MeetingStatus.TRANSCRIBED]),
+        Meeting.created_at < cutoff,
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    matched_count = len(rows)
+    matched_bytes = sum(int(m.file_size or 0) for m in rows)
+
+    if body.dry_run:
+        return {
+            "dry_run": True,
+            "matched_count": matched_count,
+            "deleted_count": 0,
+            "freed_bytes": matched_bytes,
+        }
+
+    deleted_count = 0
+    freed_bytes = 0
+    for m in rows:
+        object_key = m.oss_object_key
+        try:
+            await oss_service.delete_file(object_key)
+        except Exception as e:
+            logger.warning(f"清理音频对象失败 meeting={m.id}: {e}")
+            continue
+        freed_bytes += int(m.file_size or 0)
+        m.oss_object_key = None
+        m.file_size = 0
+        deleted_count += 1
+
+    await db.commit()
+    await record_action(
+        actor=user_info, action="storage.cleanup_audio",
+        target_type="storage", target_id="audio",
+        request=request,
+        detail={
+            "older_than_days": body.older_than_days,
+            "matched_count": matched_count,
+            "deleted_count": deleted_count,
+            "freed_bytes": freed_bytes,
+        },
+    )
+    return {
+        "dry_run": False,
+        "matched_count": matched_count,
+        "deleted_count": deleted_count,
+        "freed_bytes": freed_bytes,
+    }
 
 
 async def _assert_service_url(url: str, label: str) -> None:

@@ -123,6 +123,18 @@ async def login(
     result = await db.execute(select(User).where(User.loginid == body.loginid))
     user = result.scalar_one_or_none()
 
+    # 被管理员禁用的账号一律拒绝登录（本地 / OA 均适用），且不进入密码校验
+    if user is not None and getattr(user, "is_active", True) is False:
+        logger.warning(f"登录失败：账号已被禁用 {body.loginid}")
+        await record_action(
+            actor={"loginid": user.loginid, "is_admin": user.is_admin,
+                   "姓名": user.name or user.loginid},
+            action="auth.login", target_type="auth", target_id=user.loginid,
+            request=request, result="fail",
+            detail={"reason": "账号已被禁用"},
+        )
+        return LoginResponse(success=False, message="账号已被禁用")
+
     # —— 分支 1：本地账号（local）——
     if user is not None and (user.auth_source or "local") == "local":
         if not verify_password(body.password, user.salt, user.password_hash):
@@ -146,7 +158,9 @@ async def login(
         )
 
         token = _issue_token(user)
-        user.updated_at = get_current_time()
+        now = get_current_time()
+        user.updated_at = now
+        user.last_login_at = now
         await db.commit()
 
         await record_action(
@@ -214,7 +228,9 @@ async def login(
     )
 
     token = _issue_token(user)
-    user.updated_at = get_current_time()
+    now = get_current_time()
+    user.updated_at = now
+    user.last_login_at = now
     await db.commit()
 
     await record_action(

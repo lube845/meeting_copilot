@@ -34,6 +34,10 @@
           <el-icon><Settings /></el-icon>
           <template #title>系统设置</template>
         </el-menu-item>
+        <el-menu-item v-if="userInfo?.is_admin" index="/users">
+          <el-icon><Users /></el-icon>
+          <template #title>用户管理</template>
+        </el-menu-item>
         <el-menu-item v-if="userInfo?.is_admin" index="/audit-logs">
           <el-icon><ScrollText /></el-icon>
           <template #title>审计日志</template>
@@ -76,7 +80,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { AudioLines, LayoutDashboard, FileText, Files, Settings, UserCircle, LogOut, ScrollText } from 'lucide-vue-next'
+import { AudioLines, LayoutDashboard, FileText, Files, Settings, UserCircle, LogOut, ScrollText, Users } from 'lucide-vue-next'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { now } from '@/utils/timezone'
 import { getUserInfo, logout as clearAuth } from '@/utils/auth'
@@ -98,6 +102,7 @@ const pageTitles = {
   '/meetings': '会议管理',
   '/templates': '模板管理',
   '/settings': '系统设置',
+  '/users': '用户管理',
   '/audit-logs': '审计日志'
 }
 

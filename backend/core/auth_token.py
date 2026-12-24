@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 from typing import Optional
 
 from loguru import logger
@@ -39,9 +40,15 @@ def _sign(payload_bytes: bytes) -> str:
     ).hexdigest()
 
 
-def sign(payload: dict) -> str:
-    """签名 payload（dict）→ 返回 v1.<b64>.<sig>"""
-    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+def sign(payload: dict, ttl: Optional[int] = None) -> str:
+    """签名 payload（dict）→ 返回 v1.<b64>.<sig>
+
+    ttl 不为 None 时自动补 exp=now+ttl（短效票据场景），不覆盖 payload 里已有的 exp。
+    """
+    data = dict(payload)
+    if ttl is not None and "exp" not in data:
+        data["exp"] = time.time() + ttl
+    raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     body = _b64encode(raw).encode("ascii")
     sig = _sign(body)
     return f"{_TOKEN_VERSION}.{body.decode('ascii')}.{sig}"
@@ -67,7 +74,6 @@ def verify(token: str) -> Optional[dict]:
         return None
 
     # 过期校验（用 payload 里的 exp 字段，不再信任客户端 login_time）
-    import time
     exp = payload.get("exp")
     if exp is None:
         logger.info("auth_token: 缺少过期时间")

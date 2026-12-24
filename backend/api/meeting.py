@@ -11,12 +11,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
-from fastapi.responses import StreamingResponse
-from sqlalchemy import delete, select, func, or_
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request, Header
+from fastapi.responses import StreamingResponse, Response
+from sqlalchemy import delete, select, func, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from backend.core import auth_token
 from backend.core.config import settings
 from backend.core.database import get_db
 from backend.core.datetime_utils import get_current_time
@@ -36,8 +37,10 @@ from backend.schemas.meeting import (
     MeetingInitUploadResponse,
     MeetingListResponse,
     MeetingMinutesRequest,
+    MeetingMinutesUpdateRequest,
     MeetingResponse,
     MeetingTranscriptResponse,
+    MeetingTranscriptUpdateRequest,
     TranscriptSegmentItem,
 )
 from backend.services import task_queue_service
@@ -47,7 +50,124 @@ from backend.services.template_service import load_templates, get_template_keys
 from backend.api.auth import get_current_user
 
 router = APIRouter(prefix="/meetings", tags=["meetings"], dependencies=[Depends(get_current_user)])
+# 音频流路由独立于登录态路由：<audio> 标签不会携带 X-User-Info 头，
+# 改由查询参数 ticket（短效 HMAC 票据）鉴权，避免被路由级 get_current_user 拦截。
+audio_router = APIRouter(prefix="/meetings", tags=["meetings-audio"])
 logger = logging.getLogger(__name__)
+
+AUDIO_TICKET_TTL = 3600
+AUDIO_CHUNK_BYTES = 64 * 1024
+_CANCELLED_BY_USER_MESSAGE = "用户已取消"
+
+_AUDIO_MIME_TYPES = {
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "mp4": "audio/mp4",
+    "m4a": "audio/mp4",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+    "webm": "audio/webm",
+    "amr": "audio/amr",
+}
+
+
+def _issue_audio_ticket(meeting_id: int, loginid: str, ttl: int = AUDIO_TICKET_TTL) -> str:
+    """签发短效音频播放票据（绑定 scope / meeting_id / loginid）"""
+    return auth_token.sign(
+        {"scope": "audio", "meeting_id": meeting_id, "loginid": loginid},
+        ttl=ttl,
+    )
+
+
+def _verify_audio_ticket(ticket: Optional[str], meeting_id: int) -> dict:
+    """校验音频播放票据：非法/过期 401，跨会议/作用域不符 403"""
+    if not ticket:
+        raise HTTPException(status_code=401, detail="缺少播放票据")
+    payload = auth_token.verify(ticket)
+    if not payload:
+        raise HTTPException(status_code=401, detail="播放票据无效或已过期")
+    if payload.get("scope") != "audio":
+        raise HTTPException(status_code=403, detail="票据作用域不匹配")
+    try:
+        token_meeting_id = int(payload.get("meeting_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=403, detail="票据会议信息非法")
+    if token_meeting_id != meeting_id:
+        raise HTTPException(status_code=403, detail="票据与会议不匹配")
+    return payload
+
+
+def _parse_range_header(range_header: str, total_size: int) -> tuple[int, int]:
+    """解析单个 HTTP Range（bytes=start-end / start- / -suffix），返回闭区间 (start, end)
+
+    非法、越界、多段或空对象一律抛 ValueError，由调用方返回 416。
+    """
+    if not range_header or not range_header.strip():
+        raise ValueError("缺少 Range")
+    value = range_header.strip()
+    if not value.lower().startswith("bytes="):
+        raise ValueError("仅支持 bytes 范围")
+    spec = value[len("bytes="):].strip()
+    if not spec or "," in spec or "-" not in spec or total_size <= 0:
+        raise ValueError("非法 Range")
+    start_s, end_s = spec.split("-", 1)
+
+    if start_s == "":
+        if not end_s.isdigit():
+            raise ValueError("非法后缀范围")
+        suffix = int(end_s)
+        if suffix <= 0:
+            raise ValueError("后缀长度非法")
+        start = max(total_size - suffix, 0)
+        end = total_size - 1
+    else:
+        if not start_s.isdigit():
+            raise ValueError("起始位置非法")
+        start = int(start_s)
+        if end_s == "":
+            end = total_size - 1
+        else:
+            if not end_s.isdigit():
+                raise ValueError("结束位置非法")
+            end = int(end_s)
+        if start >= total_size or end < start:
+            raise ValueError("Range 越界")
+        if end >= total_size:
+            end = total_size - 1
+    return start, end
+
+
+def _infer_audio_content_type(object_key: str, fallback: Optional[str] = None) -> str:
+    """按对象键扩展名推断音频 Content-Type"""
+    ext = object_key.rsplit(".", 1)[-1].lower() if "." in (object_key or "") else ""
+    if ext in _AUDIO_MIME_TYPES:
+        return _AUDIO_MIME_TYPES[ext]
+    return fallback or "application/octet-stream"
+
+
+def _close_object_response(response) -> None:
+    if response is None:
+        return
+    try:
+        response.close()
+    except Exception:
+        pass
+    try:
+        response.release_conn()
+    except Exception:
+        pass
+
+
+async def _iter_object_stream(response, chunk_size: int = AUDIO_CHUNK_BYTES):
+    """流式输出 MinIO 响应，结束时（含异常/客户端断开）关闭并释放连接"""
+    try:
+        while True:
+            chunk = await asyncio.to_thread(response.read, chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        await asyncio.to_thread(_close_object_response, response)
 
 
 def _escape_like(value: str) -> str:
@@ -429,6 +549,62 @@ async def list_owners(
     }
 
 
+@router.get("/stats")
+async def get_meeting_stats(
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """当前可见会议的聚合统计（与列表同口径按 owner_scope 隔离）
+
+    注意：必须注册在 `/{meeting_id}` 之前，否则 stats 会被当成 meeting_id。
+    """
+    scope = owner_scope(user_info)
+
+    status_stmt = select(Meeting.status, func.count(Meeting.id)).group_by(Meeting.status)
+    audio_cond = Meeting.oss_object_key.isnot(None)
+    agg_stmt = select(
+        func.coalesce(func.sum(Meeting.speaker_cnt), 0),
+        func.coalesce(func.sum(case((audio_cond, 1), else_=0)), 0),
+        func.coalesce(func.sum(case((audio_cond, Meeting.file_size), else_=0)), 0),
+    )
+    if scope is not None:
+        status_stmt = status_stmt.where(scope)
+        agg_stmt = agg_stmt.where(scope)
+
+    status_rows = (await db.execute(status_stmt)).all()
+    total_meetings = 0
+    ready_count = 0
+    failed_count = 0
+    transcribing_count = 0
+    failed_statuses = {
+        MeetingStatus.FAILED,
+        MeetingStatus.TRANSCRIBE_FAILED,
+        MeetingStatus.UPLOAD_FAILED,
+    }
+    for status, count in status_rows:
+        count = int(count or 0)
+        total_meetings += count
+        if status == MeetingStatus.READY:
+            ready_count += count
+        elif status == MeetingStatus.TRANSCRIBING:
+            transcribing_count += count
+        elif status in failed_statuses:
+            failed_count += count
+
+    agg_row = (await db.execute(agg_stmt)).one()
+    total_speakers, audio_file_count, total_audio_bytes = agg_row
+
+    return {
+        "total_meetings": total_meetings,
+        "ready_count": ready_count,
+        "failed_count": failed_count,
+        "transcribing_count": transcribing_count,
+        "total_speakers": int(total_speakers or 0),
+        "audio_file_count": int(audio_file_count or 0),
+        "total_audio_bytes": int(total_audio_bytes or 0),
+    }
+
+
 @router.get("/{meeting_id}", response_model=MeetingResponse)
 async def get_meeting(
     meeting_id: int,
@@ -437,6 +613,86 @@ async def get_meeting(
 ):
     m = await load_visible_meeting(db, meeting_id, user_info)
     return _meeting_to_response(m)
+
+
+@router.put("/{meeting_id}/transcript", response_model=MeetingResponse)
+async def update_transcript(
+    meeting_id: int,
+    body: MeetingTranscriptUpdateRequest,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """在线编辑并保存转写全文（导出 Word 时读取最新内容）"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    m.transcript_markdown = body.transcript_markdown
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.update_transcript",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"length": len(body.transcript_markdown or "")},
+    )
+    return _meeting_to_response(m)
+
+
+@router.put("/{meeting_id}/minutes", response_model=MeetingResponse)
+async def update_minutes(
+    meeting_id: int,
+    body: MeetingMinutesUpdateRequest,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """在线编辑并保存会议纪要（非空且原为已转写时推进为已完成）"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    m.meeting_minutes = body.meeting_minutes
+    if (body.meeting_minutes or "").strip() and m.status == MeetingStatus.TRANSCRIBED:
+        m.status = MeetingStatus.READY
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.update_minutes",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"length": len(body.meeting_minutes or "")},
+    )
+    return _meeting_to_response(m)
+
+
+@router.delete("/{meeting_id}/audio")
+async def delete_meeting_audio(
+    meeting_id: int,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """清理会议原始音频（保留转写、段落、纪要及会议状态，释放存储空间）"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    object_key = m.oss_object_key
+    freed_bytes = int(m.file_size or 0) if object_key else 0
+    object_deleted = False
+
+    if object_key:
+        try:
+            await oss_service.delete_file(object_key)
+            object_deleted = True
+        except Exception as e:
+            # 对象已不存在时按容错处理，仍然清理数据库中的音频引用
+            logger.warning(f"清理音频对象失败（按已丢失跳过）meeting={meeting_id}: {e}")
+
+    m.oss_object_key = None
+    m.file_size = 0
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.delete_audio",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"freed_bytes": freed_bytes, "object_deleted": object_deleted},
+    )
+    return {"freed_bytes": freed_bytes, "has_audio": False}
 
 
 @router.delete("/{meeting_id}")
@@ -622,18 +878,133 @@ async def get_latest_task(
     }
 
 
+@router.post("/{meeting_id}/task/cancel")
+async def cancel_meeting_task(
+    meeting_id: int,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """手动取消该会议所有活跃任务，并把会议状态恢复到最近一次可用结果"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+
+    rows = (await db.execute(
+        select(TaskQueue).where(
+            TaskQueue.meeting_id == meeting_id,
+            TaskQueue.status.in_(
+                [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRY]
+            ),
+        )
+    )).scalars().all()
+    tasks = list(rows)
+    for task in tasks:
+        task.status = TaskStatus.FAILED
+        task.attempts = task.max_attempts
+        task.error_message = _CANCELLED_BY_USER_MESSAGE
+        task.progress_text = "已取消"
+        task.locked_by = None
+        task.locked_at = None
+
+    if m.meeting_minutes:
+        m.status = MeetingStatus.READY
+    elif m.transcript_markdown:
+        m.status = MeetingStatus.TRANSCRIBED
+    else:
+        m.status = MeetingStatus.UPLOADED
+    m.error_message = None
+
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.cancel_task",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"cancelled_count": len(tasks)},
+    )
+    return {"cancelled_count": len(tasks), "status": m.status.value}
+
+
 @router.get("/{meeting_id}/play")
 async def get_play_url(
     meeting_id: int,
     db: AsyncSession = Depends(get_db),
     user_info: dict = Depends(get_current_user),
 ):
-    """获取 MinIO presigned 播放 URL"""
+    """签发短效播放票据并返回前端可达的音频代理 URL"""
     m = await load_visible_meeting(db, meeting_id, user_info)
     if not m.oss_object_key:
         raise HTTPException(status_code=400, detail="音频尚未上传")
-    signed = await oss_service.get_presigned_url(m.oss_object_key, expires=3600)
-    return {"play_url": signed, "expires_in": 3600}
+    ticket = _issue_audio_ticket(
+        meeting_id, current_loginid(user_info), ttl=AUDIO_TICKET_TTL
+    )
+    return {
+        "play_url": f"/api/v1/meetings/{meeting_id}/audio?ticket={ticket}",
+        "expires_in": AUDIO_TICKET_TTL,
+    }
+
+
+@audio_router.get("/{meeting_id}/audio")
+async def stream_meeting_audio(
+    meeting_id: int,
+    ticket: Optional[str] = None,
+    range_header: Optional[str] = Header(None, alias="Range"),
+    db: AsyncSession = Depends(get_db),
+):
+    """HTTP Range 音频流代理（通过 query ticket 鉴权，供 <audio> 标签直接使用）"""
+    _verify_audio_ticket(ticket, meeting_id)
+
+    m = await db.get(Meeting, meeting_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="会议不存在")
+    object_key = m.oss_object_key
+    if not object_key:
+        raise HTTPException(status_code=400, detail="音频尚未上传")
+
+    try:
+        stat = await oss_service.stat_file(object_key)
+    except Exception as e:
+        logger.warning(f"音频对象信息读取失败 meeting={meeting_id}: {e}")
+        raise HTTPException(status_code=404, detail="音频文件不存在")
+
+    total_size = int(stat.get("size") or 0)
+    content_type = _infer_audio_content_type(object_key, stat.get("content_type"))
+
+    if range_header:
+        try:
+            start, end = _parse_range_header(range_header, total_size)
+        except ValueError:
+            return Response(
+                status_code=416,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{total_size}",
+                },
+            )
+        length = end - start + 1
+        response = await oss_service.get_file_range(object_key, start, length)
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Range": f"bytes {start}-{end}/{total_size}",
+            "Content-Length": str(length),
+        }
+        return StreamingResponse(
+            _iter_object_stream(response),
+            status_code=206,
+            media_type=content_type,
+            headers=headers,
+        )
+
+    response = await oss_service.get_file_range(object_key, 0, total_size)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(total_size),
+    }
+    return StreamingResponse(
+        _iter_object_stream(response),
+        status_code=200,
+        media_type=content_type,
+        headers=headers,
+    )
 
 
 @router.get("/{meeting_id}/export-docx")

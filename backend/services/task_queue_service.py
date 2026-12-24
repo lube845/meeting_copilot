@@ -39,6 +39,19 @@ from backend.services.template_service import load_templates
 from backend.services.audit_service import record_action
 
 
+CANCELLED_BY_USER_MESSAGE = "用户已取消"
+
+
+async def _task_was_cancelled(session: AsyncSession, task_id: int) -> bool:
+    """重新读取任务状态，判断是否已被用户手动取消"""
+    task = await session.get(TaskQueue, task_id)
+    return (
+        task is not None
+        and task.status == TaskStatus.FAILED
+        and task.error_message == CANCELLED_BY_USER_MESSAGE
+    )
+
+
 # ——— worker 实例标识（同一进程内按 worker 名区分）———
 def _make_instance_id(name: str) -> str:
     return f"{socket.gethostname()}-{os.getpid()}-{name}"
@@ -269,6 +282,12 @@ async def mark_success(task_id: int) -> None:
             task = await session.get(TaskQueue, task_id)
             if task is None:
                 return
+            if (
+                task.status == TaskStatus.FAILED
+                and task.error_message == CANCELLED_BY_USER_MESSAGE
+            ):
+                logger.info(f"task_queue_worker task_id={task_id} 已被用户取消，跳过成功写回")
+                return
             task.status = TaskStatus.SUCCESS
             task.progress = 100
             task.progress_text = "完成"
@@ -418,6 +437,11 @@ async def _run_transcribe(task_id: int) -> None:
 
         await update_progress(task_id, 95, "写入数据库")
         async with AsyncSessionLocal() as session:
+            if await _task_was_cancelled(session, task_id):
+                logger.info(
+                    f"task_id={task_id} 已被用户取消，放弃写回转写结果 meeting={meeting_id}"
+                )
+                return
             m = await session.get(
                 Meeting, meeting_id, options=[selectinload(Meeting.segments)]
             )
@@ -513,6 +537,11 @@ async def _run_minutes(task_id: int) -> None:
 
         await update_progress(task_id, 95, "写入数据库")
         async with AsyncSessionLocal() as session:
+            if await _task_was_cancelled(session, task_id):
+                logger.info(
+                    f"task_id={task_id} 已被用户取消，放弃写回纪要结果 meeting={meeting_id}"
+                )
+                return
             m = await session.get(Meeting, meeting_id)
             if m is None:
                 await _mark_failed_by_id(task_id, "会议在写入前被删除")

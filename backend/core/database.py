@@ -109,6 +109,8 @@ async def init_db():
 _USER_EXTRA_COLUMNS = {
     "auth_source": "VARCHAR(20) NOT NULL DEFAULT 'local' COMMENT '账号来源：local/oa'",
     "job_title": "VARCHAR(64) NULL COMMENT '岗位'",
+    "is_active": "TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用（禁用后无法登录）'",
+    "last_login_at": "DATETIME NULL COMMENT '最后登录时间'",
 }
 
 

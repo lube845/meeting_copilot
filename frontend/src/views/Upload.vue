@@ -47,11 +47,23 @@
       </el-descriptions>
 
       <div class="progress-info" v-if="polling">
-        <el-progress
-          :percentage="realProgress"
-          :status="realProgress >= 100 ? 'success' : (taskFailed ? 'exception' : undefined)"
-          :stroke-width="14"
-        />
+        <div class="progress-row">
+          <el-progress
+            :percentage="realProgress"
+            :status="realProgress >= 100 ? 'success' : (taskFailed ? 'exception' : undefined)"
+            :stroke-width="14"
+            style="flex: 1;"
+          />
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :loading="cancelling"
+            @click="handleCancelTask"
+          >
+            取消任务
+          </el-button>
+        </div>
         <p class="progress-text">
           {{ progressText }}
           <span v-if="task && task.attempts > 1" class="retry-tag">
@@ -75,7 +87,7 @@
 <script setup>
 import { ref, onBeforeUnmount } from 'vue'
 import { Upload } from 'lucide-vue-next'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/api'
 
 const emit = defineEmits(['completed', 'failed'])
@@ -89,9 +101,11 @@ const progressText = ref('正在处理...')
 const task = ref(null)
 const realProgress = ref(0)
 const taskFailed = ref(false)
+const cancelling = ref(false)
 
 let pollTimer = null
 let pollToken = 0
+let pollingMeetingId = null
 
 const MAX_UPLOAD_BYTES = 500 * 1024 * 1024  // 500MB，与后端/nginx 对齐
 const ACCEPT_FORMATS = ['wav', 'mp3', 'mp4', 'm4a', 'flac', 'ogg', 'webm', 'amr']
@@ -201,6 +215,7 @@ async function handleStartUpload() {
 
 function startPolling(meetingId) {
   stopPolling()
+  pollingMeetingId = meetingId
   const token = ++pollToken
   polling.value = true
   taskFailed.value = false
@@ -267,8 +282,47 @@ function stopPolling() {
   polling.value = false
 }
 
+async function handleCancelTask() {
+  const meetingId = currentMeeting.value?.id || pollingMeetingId
+  if (!meetingId) return
+  try {
+    await ElMessageBox.confirm(
+      '确定取消当前转写任务吗？取消后可以重新提交。',
+      '取消任务',
+      {
+        type: 'warning',
+        confirmButtonText: '确定取消',
+        cancelButtonText: '继续等待',
+      }
+    )
+  } catch {
+    return
+  }
+  cancelling.value = true
+  try {
+    const res = await api.meeting.cancelTask(meetingId)
+    stopPolling()
+    task.value = null
+    progressText.value = '已取消'
+    const m = await api.meeting.get(meetingId, { silent: true }).catch(() => null)
+    if (m) currentMeeting.value = m
+    ElMessage.success(
+      res?.cancelled_count > 0
+        ? `已取消 ${res.cancelled_count} 个任务`
+        : '任务已取消'
+    )
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('取消失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    cancelling.value = false
+  }
+}
+
 function resetUpload() {
   stopPolling()
+  pollingMeetingId = null
   uploadRef.value?.clearFiles?.()
   fileList.value = []
   currentMeeting.value = null
@@ -324,6 +378,12 @@ onBeforeUnmount(() => {
 
 .progress-card {
   margin-top: 16px;
+}
+
+.progress-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .progress-info {

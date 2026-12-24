@@ -112,6 +112,8 @@ ASR_API_KEY=xxx          # 可选，会作为 Bearer Token 发送
 | 查看系统设置、查看模板列表 | 登录用户 |
 | **查看所有人的会议数据**、按归属人筛选 | **仅管理员** |
 | **修改** LLM / ASR 配置、**修改**全局会议纪要模板、测试连接 | **仅管理员** |
+| **用户与权限管理**（启停账号、授予/撤销管理员） | **仅管理员** |
+| **存储与磁盘治理**（存储统计、批量清理原音频） | **仅管理员** |
 | 审计日志查询 / 导出 | **仅管理员** |
 
 ### 会议数据隔离
@@ -247,10 +249,44 @@ docker build \
 
 ## 功能模块
 
-- **数据概览**：会议数量、已生成纪要、说话人统计
+- **数据概览**：后端真实聚合统计（总会议数、已生成纪要、转写中、失败数、说话人次、音频文件数与占用）
 - **上传转写**：支持 wav / mp3 / mp4 / m4a / flac / ogg / webm / amr
-- **会议管理**：列表 / 详情 / 删除 / 下载 Word
+- **会议管理**：列表 / 详情 / 删除 / 下载 Word；转写与纪要可在线编辑
+- **音频播放与清理**：支持 Range 流式播放与分段定位；转写/纪要生成后可清理原音频释放空间（保留文本与纪要）
+- **用户管理**：管理员可搜索账号、切换管理员权限、启用/禁用账号（禁用后无法登录，防自我降权/禁用）
+- **存储治理**：管理员查看磁盘与音频占用，按保留天数预览并批量清理旧音频
 - **系统设置**：LLM 和 ASR 在线配置 + 测试连接
+
+## 备份与恢复
+
+备份/恢复脚本全部通过 Docker 执行，宿主机无需安装 mysql-client、tar、gzip：
+
+```bash
+# 备份 MySQL 逻辑库 + MinIO 数据卷 + 会议模板卷
+./scripts/backup.sh
+# 默认输出到 backups/meeting_copilot_<时间戳>/
+# 也可指定目录：./scripts/backup.sh /path/to/backup-dir
+
+# 恢复（默认取最新备份目录；恢复期间自动暂停后端，完成后重新拉起）
+./scripts/restore.sh
+# 指定备份目录并跳过交互确认：
+./scripts/restore.sh --yes backups/meeting_copilot_20261224_120000
+```
+
+> 恢复会先删除并重建 `DB_NAME` 数据库，并清空覆盖 MinIO/模板卷，请确认备份完整后再执行。
+
+## HTTPS 反向代理模板
+
+`docker/nginx.https.conf.example` 提供了宿主机 Nginx 的 HTTPS 生产反代模板：
+TLS 1.2/1.3、HSTS、500MB 上传上限、900s 长超时、`proxy_request_buffering off`，
+以及 Range 头透传与关闭响应缓冲（保证音频流式播放和断点续传），上游为
+`http://127.0.0.1:8901`（即本栈前端容器端口）。
+
+```bash
+sudo cp docker/nginx.https.conf.example /etc/nginx/conf.d/meeting-copilot.conf
+# 修改 server_name 与 ssl_certificate / ssl_certificate_key 为实际域名和证书
+sudo nginx -t && sudo systemctl reload nginx
+```
 
 ## 开发
 

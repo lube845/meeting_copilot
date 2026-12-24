@@ -98,6 +98,17 @@ class MeetingMinutesResponse(BaseModel):
     meeting_minutes: str
 
 
+# ---------- Transcript / Minutes 在线编辑 ----------
+
+class MeetingTranscriptUpdateRequest(BaseModel):
+    """在线编辑转写全文"""
+    transcript_markdown: str = Field(..., description="转写 Markdown 全文")
+
+
+class MeetingMinutesUpdateRequest(BaseModel):
+    """在线编辑会议纪要"""
+    meeting_minutes: str = Field(..., description="会议纪要 Markdown")
+
 # ---------- Transcript ----------
 
 class TranscriptSegmentItem(BaseModel):

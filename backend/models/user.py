@@ -26,5 +26,7 @@ class User(Base):
         comment="账号来源：local=本地密码，oa=OA 认证",
     )
     is_admin = Column(Boolean, default=False, nullable=False, comment="是否管理员")
+    is_active = Column(Boolean, default=True, nullable=False, comment="是否启用（禁用后无法登录）")
+    last_login_at = Column(DateTime, nullable=True, comment="最后登录时间")
     created_at = Column(DateTime, default=get_current_time, comment="创建时间")
     updated_at = Column(DateTime, default=get_current_time, onupdate=get_current_time, comment="更新时间")

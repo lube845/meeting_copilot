@@ -18,7 +18,15 @@ from backend.services.oss_service import oss_service
 from backend.services import task_queue_service
 from backend.models.task_queue import TaskType
 from backend.middleware.audit_middleware import audit_middleware
-from backend.api import asr_router, meeting_router, transcript_router, settings_router
+from backend.api import (
+    asr_router,
+    meeting_router,
+    audio_router,
+    transcript_router,
+    settings_router,
+    storage_router,
+    users_router,
+)
 from backend.api.audit_log import router as audit_log_router
 from backend.api.auth import router as auth_router
 
@@ -171,8 +179,11 @@ async def root():
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(asr_router, prefix="/api/v1")
 app.include_router(meeting_router, prefix="/api/v1")
+app.include_router(audio_router, prefix="/api/v1")
 app.include_router(transcript_router, prefix="/api/v1")
 app.include_router(settings_router, prefix="/api/v1")
+app.include_router(storage_router, prefix="/api/v1")
+app.include_router(users_router, prefix="/api/v1")
 app.include_router(audit_log_router, prefix="/api/v1")
 
 

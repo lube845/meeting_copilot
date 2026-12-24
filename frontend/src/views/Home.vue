@@ -7,7 +7,7 @@
           <div class="stat-content">
             <div class="stat-info">
               <div class="stat-label">总会议数</div>
-              <div class="stat-value mc-nums">{{ stats.total }}</div>
+              <div class="stat-value mc-nums">{{ stats.total_meetings }}</div>
             </div>
             <FileText :size="22" class="stat-icon" />
           </div>
@@ -18,7 +18,7 @@
           <div class="stat-content">
             <div class="stat-info">
               <div class="stat-label">已生成纪要</div>
-              <div class="stat-value mc-nums">{{ stats.ready }}</div>
+              <div class="stat-value mc-nums">{{ stats.ready_count }}</div>
             </div>
             <FileCheck :size="22" class="stat-icon" />
           </div>
@@ -29,7 +29,7 @@
           <div class="stat-content">
             <div class="stat-info">
               <div class="stat-label">总说话人次</div>
-              <div class="stat-value mc-nums">{{ stats.speakers }}</div>
+              <div class="stat-value mc-nums">{{ stats.total_speakers }}</div>
             </div>
             <Users :size="22" class="stat-icon" />
           </div>
@@ -40,7 +40,7 @@
           <div class="stat-content">
             <div class="stat-info">
               <div class="stat-label">转写失败</div>
-              <div class="stat-value accent mc-nums">{{ stats.failed }}</div>
+              <div class="stat-value accent mc-nums">{{ stats.failed_count }}</div>
             </div>
             <TriangleAlert :size="22" class="stat-icon accent" />
           </div>
@@ -109,7 +109,15 @@ import { FileText, FileCheck, Users, TriangleAlert, ArrowRight } from 'lucide-vu
 import { formatDate } from '@/utils/timezone'
 import api from '@/api'
 
-const stats = reactive({ total: 0, ready: 0, speakers: 0, failed: 0 })
+const stats = reactive({
+  total_meetings: 0,
+  ready_count: 0,
+  failed_count: 0,
+  transcribing_count: 0,
+  total_speakers: 0,
+  audio_file_count: 0,
+  total_audio_bytes: 0,
+})
 const recent = ref([])
 const loading = ref(false)
 
@@ -136,16 +144,13 @@ function statusTagType(s) {
 async function loadData() {
   loading.value = true
   try {
-    // 单次请求同时满足最近会议与统计，避免重复拉取
-    const res = await api.meeting.list({ page: 1, page_size: 100 })
-    const all = res.items || []
-    recent.value = all.slice(0, 5)
-    stats.total = res.total || 0
-    stats.ready = all.filter(x => x.status === 'ready').length
-    stats.failed = all.filter(x =>
-      ['failed', 'transcribe_failed', 'upload_failed'].includes(x.status)
-    ).length
-    stats.speakers = all.reduce((sum, x) => sum + (x.speaker_cnt || 0), 0)
+    // 统计走真实聚合接口（不受分页 100 条限制）；列表只取最近 5 条
+    const [statsRes, listRes] = await Promise.all([
+      api.meeting.stats(),
+      api.meeting.list({ page: 1, page_size: 5 }),
+    ])
+    Object.assign(stats, statsRes || {})
+    recent.value = listRes.items || []
   } catch (e) {
     console.error('加载失败', e)
   } finally {

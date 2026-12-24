@@ -72,6 +72,7 @@ export default {
       }
       return res
     }),
+    stats: () => request.get('/meetings/stats'),
     get: (id, config = {}) => request.get(`/meetings/${id}`, config),
     owners: () => request.get('/meetings/owners'),
     initUpload: (data) => request.post('/meetings/init-upload', data),
@@ -79,11 +80,26 @@ export default {
       headers: { 'Content-Type': 'multipart/form-data' }
     }),
     delete: (id) => request.delete(`/meetings/${id}`),
+    deleteAudio: (id) => request.delete(`/meetings/${id}/audio`),
     generateMinutes: (id, data) => request.post(`/meetings/${id}/minutes`, data),
     retranscribe: (id) => request.post(`/meetings/${id}/retranscribe`),
     getTask: (id, config = {}) => request.get(`/meetings/${id}/task`, config),
+    play: (id) => request.get(`/meetings/${id}/play`),
     getPlayUrl: (id) => request.get(`/meetings/${id}/play`),
+    updateTranscript: (id, transcript_markdown) => request.put(`/meetings/${id}/transcript`, { transcript_markdown }),
+    updateMinutes: (id, meeting_minutes) => request.put(`/meetings/${id}/minutes`, { meeting_minutes }),
+    cancelTask: (id) => request.post(`/meetings/${id}/task/cancel`),
     exportDocx: (id) => request.get(`/meetings/${id}/export-docx`, { responseType: 'blob' }),
+  },
+
+  users: {
+    list: (params) => request.get('/admin/users', { params }),
+    update: (userId, data) => request.put(`/admin/users/${encodeURIComponent(userId)}`, data),
+  },
+
+  storage: {
+    stats: () => request.get('/admin/storage/stats'),
+    cleanupAudio: (data) => request.post('/admin/storage/cleanup-audio', data),
   },
 
   audit: {

@@ -43,6 +43,12 @@ const routes = [
         meta: { adminOnly: true }
       },
       {
+        path: '/users',
+        name: 'Users',
+        component: () => import('@/views/Users.vue'),
+        meta: { requiresAuth: true, requiresAdmin: true }
+      },
+      {
         path: '/audit-logs',
         name: 'AuditLogs',
         component: () => import('@/views/AuditLogs.vue'),
@@ -93,7 +99,7 @@ router.beforeEach((to, from, next) => {
   }
 
   // admin-only 页面：非管理员跳 /home
-  if (to.meta.adminOnly && !userInfo.is_admin) {
+  if ((to.meta.adminOnly || to.meta.requiresAdmin) && !userInfo.is_admin) {
     next({ path: '/home' })
     return
   }

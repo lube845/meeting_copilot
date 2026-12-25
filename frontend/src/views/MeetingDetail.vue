@@ -290,16 +290,6 @@
               </el-select>
             </el-form-item>
 
-            <el-form-item v-if="form.template_key && templates[form.template_key]">
-              <el-input
-                :model-value="templates[form.template_key]"
-                type="textarea"
-                :rows="6"
-                readonly
-                class="template-preview"
-              />
-            </el-form-item>
-
             <el-form-item>
               <el-button
                 type="primary"
@@ -1244,11 +1234,5 @@ onBeforeUnmount(() => {
   font-size: 13px;
   color: var(--mc-muted);
   min-width: 56px;
-}
-
-.template-preview :deep(textarea) {
-  font-family: 'SF Mono', 'Consolas', monospace;
-  font-size: 12px;
-  color: var(--mc-muted);
 }
 </style>

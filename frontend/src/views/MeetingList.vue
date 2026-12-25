@@ -102,22 +102,8 @@
             {{ formatDate(row.created_at) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="280" align="center" fixed="right">
+        <el-table-column label="操作" width="220" align="center" fixed="right">
           <template #default="{ row }">
-            <el-button
-              v-if="row.has_audio"
-              size="small"
-              link
-              type="primary"
-              :loading="playerLoadingId === row.id"
-              @click="handlePlay(row)"
-            >
-              <el-icon>
-                <Pause v-if="isPlayingRow(row) && !playerPaused" />
-                <Play v-else />
-              </el-icon>
-              {{ isPlayingRow(row) && !playerPaused ? '暂停' : '播放' }}
-            </el-button>
             <el-button size="small" link type="primary" @click="$router.push(`/meetings/${row.id}`)">
               查看
             </el-button>
@@ -156,34 +142,6 @@
       </div>
     </el-card>
 
-    <!-- 列表内快捷音频播放器 -->
-    <div v-if="playingMeeting && audioUrl" class="list-audio-player">
-      <div class="list-audio-head">
-        <el-icon class="list-audio-icon"><Volume2 /></el-icon>
-        <div class="list-audio-meta">
-          <span class="list-audio-title">
-            {{ playingMeeting.meeting_topic || playingMeeting.file_name || `会议 #${playingMeeting.id}` }}
-          </span>
-          <span class="list-audio-file">{{ playingMeeting.file_name }}</span>
-        </div>
-        <el-button text circle size="small" title="关闭播放器" @click="closePlayer">
-          <el-icon><X /></el-icon>
-        </el-button>
-      </div>
-      <audio
-        ref="audioRef"
-        :src="audioUrl"
-        controls
-        autoplay
-        preload="metadata"
-        style="width: 100%;"
-        @play="playerPaused = false"
-        @pause="playerPaused = true"
-        @ended="playerPaused = true"
-        @error="handleAudioError"
-      />
-    </div>
-
     <!-- 新建转写弹窗 -->
     <el-dialog
       v-model="uploadDialogVisible"
@@ -204,9 +162,9 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { Plus, Search, RefreshCw, Play, Pause, X, Volume2 } from 'lucide-vue-next'
+import { Plus, Search, RefreshCw } from 'lucide-vue-next'
 import { ElMessage } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
 import { downloadFile } from '@/utils/docx'
@@ -273,122 +231,6 @@ const pagination = reactive({
 
 const uploadDialogVisible = ref(false)
 const uploadRef = ref(null)
-
-const playingMeeting = ref(null)
-const audioUrl = ref('')
-const audioRef = ref(null)
-const playerPaused = ref(true)
-const playerLoadingId = ref(null)
-let audioRetryCount = 0
-let audioResumeTime = null
-
-function resetAudioRetry() {
-  audioRetryCount = 0
-  audioResumeTime = null
-}
-
-function isPlayingRow(row) {
-  return Boolean(
-    playingMeeting.value &&
-    Number(playingMeeting.value.id) === Number(row?.id)
-  )
-}
-
-async function openPlayer(row) {
-  playerLoadingId.value = row.id
-  try {
-    const res = await api.meeting.play(row.id)
-    if (!res?.play_url) throw new Error('未返回播放地址')
-    resetAudioRetry()
-    // 切换会议时先暂停旧音源，再平滑替换 src，保持播放器挂载不闪烁
-    try {
-      audioRef.value?.pause?.()
-    } catch (e) {
-      console.error('暂停旧音源失败', e)
-    }
-    playingMeeting.value = row
-    audioUrl.value = res.play_url
-    playerPaused.value = true
-    await nextTick()
-    const audio = audioRef.value
-    if (!audio) return
-    try {
-      audio.load?.()
-    } catch (e) {
-      console.error('重新加载音源失败', e)
-    }
-    const p = audio.play?.()
-    if (p && typeof p.catch === 'function') p.catch(() => {})
-  } catch (e) {
-    if (!e?._mcToastShown) {
-      ElMessage.error('获取音频播放地址失败：' + (e?.response?.data?.detail || e.message))
-    }
-  } finally {
-    if (playerLoadingId.value === row.id) playerLoadingId.value = null
-  }
-}
-
-async function handlePlay(row) {
-  if (!row?.has_audio) return
-  if (isPlayingRow(row)) {
-    const audio = audioRef.value
-    if (!audio) return
-    if (audio.paused) {
-      const p = audio.play?.()
-      if (p && typeof p.catch === 'function') p.catch(() => {})
-    } else {
-      audio.pause?.()
-    }
-    return
-  }
-  await openPlayer(row)
-}
-
-// 短效票据过期时自动续期 1 次，并保留 currentTime 恢复播放
-async function handleAudioError() {
-  const meeting = playingMeeting.value
-  const audio = audioRef.value
-  if (!meeting) return
-  const resumeTime = audioResumeTime ?? (Number.isFinite(audio?.currentTime) ? audio.currentTime : 0)
-  if (audioRetryCount >= 1) return
-  audioRetryCount += 1
-  try {
-    const res = await api.meeting.play(meeting.id)
-    if (!isPlayingRow(meeting) || !res?.play_url) return
-    audioResumeTime = resumeTime || 0
-    audioUrl.value = res.play_url
-    await nextTick()
-    const el = audioRef.value
-    if (!el) return
-    const restore = () => {
-      try {
-        if (audioResumeTime > 0) el.currentTime = audioResumeTime
-      } catch (e) {
-        console.error('恢复播放位置失败', e)
-      }
-      audioResumeTime = null
-      const p = el.play?.()
-      if (p && typeof p.catch === 'function') p.catch(() => {})
-      el.removeEventListener('loadedmetadata', restore)
-    }
-    if (el.readyState >= 1) restore()
-    else el.addEventListener('loadedmetadata', restore)
-  } catch (e) {
-    console.error('音频票据续期失败', e)
-  }
-}
-
-function closePlayer() {
-  try {
-    audioRef.value?.pause?.()
-  } catch (e) {
-    console.error('关闭播放器失败', e)
-  }
-  playingMeeting.value = null
-  audioUrl.value = ''
-  playerPaused.value = true
-  resetAudioRetry()
-}
 
 function openUploadDialog() {
   uploadDialogVisible.value = true
@@ -476,7 +318,6 @@ function handleReset() {
 async function handleDelete(row) {
   try {
     await api.meeting.delete(row.id)
-    if (isPlayingRow(row)) closePlayer()
     ElMessage.success('已删除')
     loadData()
   } catch (e) {
@@ -507,10 +348,6 @@ onMounted(async () => {
       console.error('加载归属人列表失败', e)
     }
   }
-})
-
-onBeforeUnmount(() => {
-  closePlayer()
 })
 </script>
 
@@ -543,55 +380,5 @@ onBeforeUnmount(() => {
   margin-top: 20px;
   display: flex;
   justify-content: flex-end;
-}
-
-.list-audio-player {
-  position: sticky;
-  bottom: 16px;
-  z-index: 20;
-  margin-top: 16px;
-  padding: 12px 16px;
-  background: var(--mc-paper, #fff);
-  border: 1px solid var(--mc-hairline, #e5e7eb);
-  border-radius: var(--mc-radius-sm, 8px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
-}
-
-.list-audio-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.list-audio-icon {
-  color: var(--mc-primary, #409eff);
-  flex-shrink: 0;
-}
-
-.list-audio-meta {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-  line-height: 1.3;
-}
-
-.list-audio-title {
-  font-family: var(--mc-font-display);
-  font-weight: 700;
-  font-size: 13px;
-  color: var(--mc-ink, #1f2937);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.list-audio-file {
-  font-size: 12px;
-  color: var(--mc-muted, #6b7280);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 </style>

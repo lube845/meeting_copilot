@@ -84,13 +84,18 @@ async def init_db():
     await ensure_database_exists()
 
     # 必须先 import 所有 model，Base.metadata 才能 create_all 出全部表
-    from backend.models import system_settings, meeting, user, audit_log, task_queue  # noqa: F401
+    from backend.models import (  # noqa: F401
+        system_settings, meeting, user, audit_log, task_queue, error_log,
+    )
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
     # 兼容老库：Base.metadata.create_all 不会 ALTER 已存在的表补列，
     # 统一走 information_schema 判断后 ADD COLUMN（MySQL 8 不支持 ADD COLUMN IF NOT EXISTS）
+
+    # 兼容老库：meetings / task_queues 加错误追踪编号列
+    await _upgrade_error_code_columns()
 
     # 兼容老库：meetings 的长文本列从 TEXT(65535 字节) 升级为 LONGTEXT
     await _upgrade_meeting_text_columns()
@@ -103,6 +108,34 @@ async def init_db():
 
     # seed 默认管理员
     await _seed_default_admin()
+
+
+async def _upgrade_error_code_columns():
+    """给已存在的 meetings / task_queues 表补上 error_code 列（幂等）"""
+    try:
+        async with engine.begin() as conn:
+            for table in ("meetings", "task_queues"):
+                existing = {
+                    r[0] for r in (
+                        await conn.execute(
+                            text(
+                                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table"
+                            ),
+                            {"table": table},
+                        )
+                    ).all()
+                }
+                if "error_code" in existing:
+                    continue
+                await conn.execute(text(
+                    f"ALTER TABLE `{table}` ADD COLUMN `error_code` "
+                    "VARCHAR(32) NULL COMMENT '最后一次失败的错误追踪编号'"
+                ))
+                logger.info(f"{table}.error_code 已添加")
+    except Exception as e:
+        # 升级失败不阻断启动（错误编号暂不可用，但主流程仍可用）
+        logger.warning(f"升级 error_code 列失败: {e}")
 
 
 # 后续版本给 users 表追加的列：{列名: 完整列定义}

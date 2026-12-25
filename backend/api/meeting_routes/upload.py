@@ -303,6 +303,7 @@ async def retranscribe_meeting(
 
     m.status = MeetingStatus.UPLOADED
     m.error_message = None
+    m.error_code = None
     task = await _facade().task_queue_service.enqueue(
         db, type=TaskType.TRANSCRIBE, meeting_id=meeting_id, commit=False,
     )
@@ -348,6 +349,7 @@ async def get_latest_task(
         "attempts": task.attempts,
         "max_attempts": task.max_attempts,
         "error_message": task.error_message,
+        "error_code": getattr(task, "error_code", None),
         "created_at": task.created_at.isoformat() if task.created_at else None,
         "updated_at": task.updated_at.isoformat() if task.updated_at else None,
     }
@@ -376,6 +378,7 @@ async def cancel_meeting_task(
         task.status = TaskStatus.FAILED
         task.attempts = task.max_attempts
         task.error_message = _CANCELLED_BY_USER_MESSAGE
+        task.error_code = None
         task.progress_text = "已取消"
         task.locked_by = None
         task.locked_at = None
@@ -390,6 +393,7 @@ async def cancel_meeting_task(
         else:
             m.status = MeetingStatus.UPLOADING
         m.error_message = None
+        m.error_code = None
 
     await db.commit()
     await _facade().record_action(

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import traceback
 from datetime import timedelta
 from typing import Optional
 
@@ -37,9 +38,22 @@ from backend.services.meeting_service import generate_minutes, snapshot_meeting_
 from backend.services.oss_service import oss_service
 from backend.services.template_service import load_templates
 from backend.services.audit_service import record_action
+from backend.services.error_service import humanize_error, record_error
 
 
 CANCELLED_BY_USER_MESSAGE = "用户已取消"
+
+
+def _resolve_stack_trace(
+    exc: Optional[BaseException], stack_trace: Optional[str]
+) -> Optional[str]:
+    if stack_trace:
+        return stack_trace
+    if exc is not None:
+        return "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+    return None
 
 
 async def _task_was_cancelled(session: AsyncSession, task_id: int) -> bool:
@@ -96,6 +110,7 @@ async def enqueue(
         max_attempts=max_attempts,
         progress=0,
         progress_text="等待执行",
+        error_code=None,
         next_run_at=get_current_time(),
     )
     db.add(task)
@@ -216,7 +231,31 @@ async def recover_running_tasks() -> int:
                 else:
                     task.status = TaskStatus.FAILED
                     task.progress_text = "失败（进程重启时已达最大尝试次数）"
-                    task.error_message = task.error_message or "进程重启导致任务中断"
+                    raw_error = task.error_message or "进程重启导致任务中断"
+                    source = f"task.{task.type.value}"
+                    human_reason = (
+                        raw_error
+                        if raw_error == "进程重启导致任务中断"
+                        else humanize_error(raw_error, source=source)
+                    )
+                    error_code = await record_error(
+                        source=source,
+                        category="task",
+                        meeting_id=task.meeting_id,
+                        task_id=task.id,
+                        exception_type="TaskInterrupted",
+                        exception_message=raw_error,
+                        user_message=human_reason,
+                        request_summary={
+                            "task_type": task.type.value,
+                            "attempts": task.attempts,
+                            "max_attempts": task.max_attempts,
+                            "recovered_on_startup": True,
+                        },
+                        is_final=True,
+                    )
+                    task.error_message = human_reason
+                    task.error_code = error_code
                     m = await session.get(Meeting, task.meeting_id)
                     if m is not None and m.status != MeetingStatus.READY:
                         preserve_existing = (
@@ -228,7 +267,8 @@ async def recover_running_tasks() -> int:
                         )
                         if not preserve_existing:
                             m.status = MeetingStatus.FAILED
-                            m.error_message = task.error_message
+                            m.error_message = human_reason
+                            m.error_code = error_code
                 recovered += 1
     if recovered:
         logger.warning(f"启动时回收了 {recovered} 个遗留 RUNNING 任务")
@@ -247,18 +287,30 @@ async def _dispatch(task: TaskQueue) -> None:
         else:
             logger.error(f"未知任务类型: {task.type}")
             await _mark_failed_by_id(task.id, f"未知任务类型: {task.type}")
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as e:
         # 服务关闭时 worker 被 cancel：不能让任务永远停在 RUNNING
         logger.warning(f"task_id={task.id} 被中断，重新排队")
         try:
-            await mark_retry_or_failed(task.id, task.meeting_id, "服务关闭，任务中断")
+            await mark_retry_or_failed(
+                task.id,
+                task.meeting_id,
+                "服务关闭，任务中断",
+                exc=e,
+                stack_trace=traceback.format_exc(),
+            )
         except Exception as e:
             logger.warning(f"中断任务回写失败（启动时会统一回收）: {e}")
         raise
     except Exception as e:
         logger.error(f"_dispatch 顶层异常: {e}", exc_info=True)
         try:
-            await mark_retry_or_failed(task.id, task.meeting_id, f"任务执行异常: {e}")
+            await mark_retry_or_failed(
+                task.id,
+                task.meeting_id,
+                f"任务执行异常: {e}",
+                exc=e,
+                stack_trace=traceback.format_exc(),
+            )
         except Exception as inner:
             logger.warning(f"异常任务回写失败（启动时会统一回收）: {inner}")
 
@@ -297,6 +349,7 @@ async def mark_success(task_id: int) -> None:
             task.progress = 100
             task.progress_text = "完成"
             task.error_message = None
+            task.error_code = None
             task.locked_by = None
             task.locked_at = None
     logger.info(f"task_queue_worker task_id={task_id} success")
@@ -320,6 +373,8 @@ async def mark_retry_or_failed(
     task_id: int,
     meeting_id: int,
     error: str,
+    exc: Optional[BaseException] = None,
+    stack_trace: Optional[str] = None,
 ) -> None:
     """失败后：未超 max_attempts → RETRY + 指数退避；否则 FAILED + 改 meeting.status=FAILED
 
@@ -343,13 +398,38 @@ async def mark_retry_or_failed(
                 )
                 return
             task_type = task.type
+            source = f"task.{task_type.value}"
+            human_reason = humanize_error(error, source=source, exc=exc)
+            resolved_stack = _resolve_stack_trace(exc, stack_trace)
+            exception_type = type(exc).__name__ if exc is not None else None
+            is_final = task.attempts >= task.max_attempts
+
+            error_code = await record_error(
+                source=source,
+                category="task",
+                meeting_id=meeting_id,
+                task_id=task_id,
+                exception_type=exception_type,
+                exception_message=error,
+                user_message=human_reason,
+                stack_trace=resolved_stack,
+                request_summary={
+                    "task_type": task_type.value,
+                    "attempts": task.attempts,
+                    "max_attempts": task.max_attempts,
+                    "status": task.status.value if task.status else None,
+                },
+                is_final=is_final,
+            )
+
             if task.attempts < task.max_attempts:
                 task.status = TaskStatus.RETRY
                 task.next_run_at = get_current_time() + timedelta(
                     seconds=_backoff_seconds(task.attempts)
                 )
                 task.progress_text = f"失败，{_backoff_seconds(task.attempts)}s 后重试"
-                task.error_message = error
+                task.error_message = human_reason
+                task.error_code = None
                 task.locked_by = None
                 task.locked_at = None
                 logger.warning(
@@ -359,7 +439,8 @@ async def mark_retry_or_failed(
             else:
                 task.status = TaskStatus.FAILED
                 task.progress_text = "失败（已重试耗尽）"
-                task.error_message = error
+                task.error_message = human_reason
+                task.error_code = error_code
                 task.locked_by = None
                 task.locked_at = None
                 logger.error(
@@ -382,7 +463,8 @@ async def mark_retry_or_failed(
                         )
                     else:
                         m.status = MeetingStatus.FAILED
-                        m.error_message = error
+                        m.error_message = human_reason
+                        m.error_code = error_code
                 final_failed = True
 
     # 事务外写审计：不在业务 AsyncSession 上下文内嵌套打开新 session
@@ -464,6 +546,8 @@ async def _run_transcribe(task_id: int) -> None:
             m.transcript_markdown = result["markdown"]
             m.speaker_cnt = result["speaker_cnt"]
             m.status = MeetingStatus.TRANSCRIBED
+            m.error_message = None
+            m.error_code = None
             for seg in m.segments:
                 await session.delete(seg)
             await session.flush()
@@ -481,7 +565,13 @@ async def _run_transcribe(task_id: int) -> None:
         logger.info(f"会议 {meeting_id} 转写完成: speaker_cnt={result.get('speaker_cnt')}")
     except Exception as e:
         logger.error(f"会议 {meeting_id} 转写失败: {e}", exc_info=True)
-        await mark_retry_or_failed(task_id, meeting_id, str(e))
+        await mark_retry_or_failed(
+            task_id,
+            meeting_id,
+            str(e),
+            exc=e,
+            stack_trace=traceback.format_exc(),
+        )
     finally:
         if tmp_path:
             try:
@@ -567,13 +657,20 @@ async def _run_minutes(task_id: int) -> None:
             if m.status in (MeetingStatus.TRANSCRIBED, MeetingStatus.FAILED):
                 m.status = MeetingStatus.READY
                 m.error_message = None
+                m.error_code = None
             await session.commit()
 
         await mark_success(task_id)
         logger.info(f"会议 {meeting_id} 纪要生成完成: length={len(minutes)}")
     except Exception as e:
         logger.error(f"会议 {meeting_id} 纪要生成失败: {e}", exc_info=True)
-        await mark_retry_or_failed(task_id, meeting_id, str(e))
+        await mark_retry_or_failed(
+            task_id,
+            meeting_id,
+            str(e),
+            exc=e,
+            stack_trace=traceback.format_exc(),
+        )
 
 
 # ——— 内部辅助（和原 api/meeting.py 重复的 helper，复制过来避免循环依赖）——

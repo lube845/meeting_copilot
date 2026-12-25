@@ -171,6 +171,7 @@ def _meeting_to_response(m) -> MeetingResponse:
         speaker_titles=m.speaker_titles or [],
         template_key=m.template_key,
         error_message=m.error_message,
+        error_code=getattr(m, "error_code", None),
         created_at=m.created_at,
         updated_at=m.updated_at,
         transcript_markdown=m.transcript_markdown,

@@ -62,6 +62,9 @@ class TaskQueue(Base):
 
     # —— 失败上下文 ——
     error_message = Column(Text, nullable=True, comment="最后一次失败的错误信息")
+    error_code = Column(
+        String(32), nullable=True, comment="最后一次失败的错误追踪编号"
+    )
 
     # —— 调度 ——
     next_run_at = Column(

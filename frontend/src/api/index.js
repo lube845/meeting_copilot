@@ -1,6 +1,8 @@
+import { h } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { getAuthToken, clearAuthSession } from '@/utils/auth'
+import { copyText } from '@/utils/clipboard'
 
 const request = axios.create({
   baseURL: '/api/v1',
@@ -9,6 +11,57 @@ const request = axios.create({
 
 // 并发 401 时只跳转/提示一次
 let isRedirecting401 = false
+
+// 5xx 只展示脱敏后的人话提示，绝不把堆栈/SQL/内网地址透传给用户
+const UNSAFE_SERVER_DETAIL_RE = /(traceback|stack\s*trace|sqlstate|sql\s+syntax|select\s+.+\s+from|insert\s+into|update\s+.+\s+set|delete\s+from|exception|error:|file\s+"[^"]+",\s+line\s+\d+|https?:\/\/|\b(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b|mysql|redis|minio|pymysql|sqlalchemy)/i
+
+function isSafeServerMessage(text) {
+  if (typeof text !== 'string') return false
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length > 200 || /[\r\n]/.test(trimmed)) return false
+  return !UNSAFE_SERVER_DETAIL_RE.test(trimmed)
+}
+
+function resolveErrorMessage(response) {
+  const status = Number(response?.status) || 0
+  const raw = response?.data?.detail || response?.data?.message || ''
+  if (status >= 500) {
+    return isSafeServerMessage(raw) ? raw.trim() : '操作失败'
+  }
+  return typeof raw === 'string' && raw.trim() ? raw : '请求失败'
+}
+
+function showErrorCodeToast(baseMsg, errorCode) {
+  const handleCopy = async () => {
+    const copied = await copyText(errorCode)
+    if (copied) {
+      ElMessage.success('已复制错误编号')
+    } else {
+      ElMessage.error('复制失败，请手动复制')
+    }
+  }
+  ElMessage({
+    type: 'error',
+    duration: 8000,
+    showClose: true,
+    message: h(
+      'div',
+      { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;line-height:1.5;' },
+      [
+        h('span', `${baseMsg}（错误编号：${errorCode}），请将编号反馈管理员`),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: handleCopy,
+            style: 'border:1px solid currentColor;background:transparent;color:inherit;border-radius:4px;padding:1px 6px;font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap;'
+          },
+          '复制编号'
+        )
+      ]
+    )
+  })
+}
 
 // 自动注入 X-User-Info 头（HMAC 签名 token）
 request.interceptors.request.use(
@@ -26,10 +79,15 @@ request.interceptors.response.use(
   response => response.data,
   error => {
     const { response, config } = error
-    const message = response?.data?.detail || response?.data?.message || '请求失败'
+    const message = resolveErrorMessage(response)
+    const errorCode = response?.data?.error_code
+      || response?.headers?.['x-error-code']
+      || response?.headers?.['X-Error-Code']
+      || null
     // silent: true 的请求失败由调用方自行处理（例如后台审计埋点、页面自定义错误 UI）
     const silent = Boolean(config?.silent)
     error._mcToastShown = false
+    if (errorCode) error._mcErrorCode = errorCode
 
     // 401 统一处理：清掉登录态，由路由守卫拦截
     if (response?.status === 401) {
@@ -51,7 +109,11 @@ request.interceptors.response.use(
     }
 
     if (!silent) {
-      ElMessage.error(message)
+      if (errorCode) {
+        showErrorCodeToast(message, errorCode)
+      } else {
+        ElMessage.error(message)
+      }
       error._mcToastShown = true
     }
     return Promise.reject(error)
@@ -105,6 +167,11 @@ export default {
   storage: {
     stats: () => request.get('/admin/storage/stats'),
     cleanupAudio: (data) => request.post('/admin/storage/cleanup-audio', data),
+  },
+
+  errorLogs: {
+    list: (params) => request.get('/admin/error-logs', { params }),
+    detail: (errorCode) => request.get(`/admin/error-logs/${encodeURIComponent(errorCode)}`),
   },
 
   audit: {

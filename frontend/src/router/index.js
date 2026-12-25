@@ -53,6 +53,12 @@ const routes = [
         name: 'AuditLogs',
         component: () => import('@/views/AuditLogs.vue'),
         meta: { adminOnly: true }
+      },
+      {
+        path: '/error-logs',
+        name: 'ErrorLogs',
+        component: () => import('@/views/ErrorLogs.vue'),
+        meta: { requiresAuth: true, requiresAdmin: true }
       }
     ]
   },

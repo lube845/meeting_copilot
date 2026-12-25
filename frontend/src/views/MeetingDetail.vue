@@ -78,7 +78,7 @@
         @cleanup-audio="handleCleanupAudio"
       />
 
-      <!-- 转写/纪要失败提示 + 重试按钮 -->
+      <!-- 转写/纪要失败提示 + 错误编号 + 重试按钮 -->
       <el-alert
         v-if="meeting.status === 'failed' || meeting.status === 'transcribe_failed'"
         :title="meeting.error_message || '处理失败'"
@@ -88,6 +88,19 @@
         class="error-alert"
       >
         <template #default>
+          <div v-if="meetingErrorCode" class="error-code-row">
+            <span class="error-code-chip">错误编号：{{ meetingErrorCode }}</span>
+            <el-button
+              class="copy-code-btn"
+              size="small"
+              type="primary"
+              plain
+              @click="handleCopyErrorCode(meetingErrorCode)"
+            >
+              复制编号
+            </el-button>
+            <span class="error-code-hint">请将编号反馈管理员</span>
+          </div>
           <div v-if="canEdit" style="margin-top: 8px;">
             <el-button size="small" type="primary" :loading="retrying" @click="handleRetryTranscribe">
               重新转写
@@ -96,7 +109,7 @@
         </template>
       </el-alert>
 
-      <!-- 纪要任务失败持久提示 + 快捷重试 -->
+      <!-- 纪要任务失败持久提示 + 错误编号 + 快捷重试 -->
       <el-alert
         v-if="task && task.type === 'minutes' && task.status === 'failed' && task.error_message !== '用户已取消' && meeting.status !== 'failed' && meeting.status !== 'transcribe_failed'"
         :title="`会议纪要生成失败：${task.error_message || '请稍后重试'}`"
@@ -106,6 +119,19 @@
         class="error-alert"
       >
         <template #default>
+          <div v-if="task.error_code" class="error-code-row">
+            <span class="error-code-chip">错误编号：{{ task.error_code }}</span>
+            <el-button
+              class="copy-code-btn"
+              size="small"
+              type="primary"
+              plain
+              @click="handleCopyErrorCode(task.error_code)"
+            >
+              复制编号
+            </el-button>
+            <span class="error-code-hint">请将编号反馈管理员</span>
+          </div>
           <div v-if="canEdit" style="margin-top: 8px;">
             <el-button
               size="small"
@@ -303,6 +329,7 @@ import { useRoute } from 'vue-router'
 import { Sparkles, Download, Share2 } from 'lucide-vue-next'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
+import { copyText } from '@/utils/clipboard'
 import { renderMarkdown } from '@/utils/markdown'
 import { downloadFile } from '@/utils/docx'
 import { getUserInfo } from '@/utils/auth'
@@ -322,6 +349,13 @@ const loading = ref(false)
 const meeting = ref(null)
 // 只读分享用户接口返回 can_edit=false；缺省值保持可编辑以兼容旧响应
 const canEdit = computed(() => meeting.value?.can_edit !== false)
+const meetingErrorCode = computed(() => {
+  const m = meeting.value
+  if (!m) return ''
+  if (m.error_code) return m.error_code
+  if (task.value?.status === 'failed' && task.value?.error_code) return task.value.error_code
+  return ''
+})
 const transcript = ref('')
 const templates = ref({})
 const activeTab = ref('transcript')
@@ -353,6 +387,16 @@ const form = reactive({
   speaker_titles: [],
   template_key: '',
 })
+
+async function handleCopyErrorCode(code) {
+  if (!code) return
+  const copied = await copyText(code)
+  if (copied) {
+    ElMessage.success('已复制错误编号')
+  } else {
+    ElMessage.error('复制失败，请手动复制')
+  }
+}
 
 function statusLabel(s) {
   const m = {
@@ -832,7 +876,7 @@ async function handleRetryTranscribe() {
     }
     await api.meeting.retranscribe(meetingId.value)
     task.value = { type: 'transcribe', status: 'pending', progress: 0, progress_text: '等待执行', attempts: 0 }
-    meeting.value = { ...meeting.value, status: 'uploaded', error_message: null }
+    meeting.value = { ...meeting.value, status: 'uploaded', error_message: null, error_code: null }
     ElMessage.success('已重新提交转写')
     activeTab.value = 'transcript'
     startTaskPolling('transcribe')

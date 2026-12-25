@@ -42,6 +42,10 @@
           <el-icon><ScrollText /></el-icon>
           <template #title>审计日志</template>
         </el-menu-item>
+        <el-menu-item v-if="userInfo?.is_admin" index="/error-logs">
+          <el-icon><AlertTriangle /></el-icon>
+          <template #title>错误日志</template>
+        </el-menu-item>
       </el-menu>
     </el-aside>
 
@@ -80,7 +84,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { AudioLines, LayoutDashboard, FileText, Files, Settings, UserCircle, LogOut, ScrollText, Users } from 'lucide-vue-next'
+import { AudioLines, LayoutDashboard, FileText, Files, Settings, UserCircle, LogOut, ScrollText, Users, AlertTriangle } from 'lucide-vue-next'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { now } from '@/utils/timezone'
 import { getUserInfo, logout as clearAuth } from '@/utils/auth'
@@ -103,7 +107,8 @@ const pageTitles = {
   '/templates': '模板管理',
   '/settings': '系统设置',
   '/users': '用户管理',
-  '/audit-logs': '审计日志'
+  '/audit-logs': '审计日志',
+  '/error-logs': '错误日志'
 }
 
 const pageTitle = computed(() => {

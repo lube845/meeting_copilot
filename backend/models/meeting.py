@@ -60,6 +60,9 @@ class Meeting(Base):
         comment="处理状态",
     )
     error_message = Column(Text, nullable=True, comment="错误信息")
+    error_code = Column(
+        String(32), nullable=True, comment="最后一次失败的错误追踪编号"
+    )
 
     # 业务字段
     speaker_cnt = Column(Integer, default=0, comment="说话人数量")

@@ -179,6 +179,7 @@ async def update_minutes(
     ):
         m.status = MeetingStatus.READY
         m.error_message = None
+        m.error_code = None
     await db.commit()
     await _facade().record_action(
         actor=user_info, action="meeting.update_minutes",
@@ -232,6 +233,7 @@ async def generate_meeting_minutes(
     m.speaker_names = body.speaker_names
     m.speaker_titles = body.speaker_titles
     m.template_key = body.template_key
+    m.error_code = None
     # 元数据更新与任务入队在同一事务提交
     task = await _facade().task_queue_service.enqueue(
         db, type=TaskType.GENERATE_MINUTES, meeting_id=meeting_id, commit=False,

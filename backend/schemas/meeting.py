@@ -54,6 +54,7 @@ class MeetingBase(BaseModel):
     speaker_titles: Optional[List[str]] = None
     template_key: Optional[str] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

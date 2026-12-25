@@ -268,6 +268,7 @@ async def update_meeting_transcript(
     if (body.transcript_markdown or "").strip() and m.status == MeetingStatus.UPLOADED:
         m.status = MeetingStatus.TRANSCRIBED
         m.error_message = None
+        m.error_code = None
     await db.commit()
     await _facade().record_action(
         actor=user_info, action="meeting.update_transcript",

@@ -21,6 +21,47 @@ from backend.models.audit_log import AuditLog
 # ——— 配置 ———
 DEDUP_WINDOW_SECONDS = 300  # 5 分钟
 
+# 敏感字段名关键字（统一转小写后做包含匹配）
+_SENSITIVE_KEY_PARTS = (
+    "password",
+    "passwd",
+    "pwd",
+    "api_key",
+    "apikey",
+    "api-key",
+    "token",
+    "secret",
+    "authorization",
+    "cookie",
+    "credential",
+    "access_key",
+    "secret_key",
+    "private_key",
+)
+
+
+def _sanitize(value: Any, _depth: int = 0) -> Any:
+    """递归脱敏 dict / list 中的密码、密钥、令牌等敏感字段
+
+    用于审计日志与错误追踪的 request_summary，避免明文凭据落库。
+    """
+    if _depth > 10:
+        return "[truncated]"
+    if isinstance(value, dict):
+        sanitized: dict[Any, Any] = {}
+        for key, val in value.items():
+            key_lower = str(key).lower()
+            if any(part in key_lower for part in _SENSITIVE_KEY_PARTS):
+                sanitized[key] = "***"
+            else:
+                sanitized[key] = _sanitize(val, _depth + 1)
+        return sanitized
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize(item, _depth + 1) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)[:500]
+
 # ——— 进程内去重表 ———
 # key: (actor_loginid, action, target_type, target_id)
 # value: 上次记录时间戳（time.time()）

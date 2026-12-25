@@ -7,6 +7,7 @@ from tempfile import NamedTemporaryFile
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import get_current_user
@@ -20,6 +21,10 @@ from backend.models.meeting import (
     MeetingStatus,
 )
 from backend.models.task_queue import TaskQueue, TaskStatus, TaskType
+from backend.services.task_queue_service import (
+    DuplicateActiveTaskError,
+    is_mysql_deadlock_error,
+)
 from backend.schemas.meeting import (
     MeetingExtractInfoResponse,
     MeetingMinutesRequest,
@@ -207,7 +212,7 @@ async def generate_meeting_minutes(
     if not m.transcript_markdown:
         raise HTTPException(status_code=400, detail="转写尚未完成，无法生成纪要")
 
-    # 防重入：已有活跃的纪要任务时直接返回该任务，避免重复入队
+    # 防重入：已有活跃的纪要任务时明确返回 409，避免重复入队
     pending = (await db.execute(
         select(TaskQueue).where(
             TaskQueue.meeting_id == meeting_id,
@@ -218,27 +223,31 @@ async def generate_meeting_minutes(
         ).limit(1)
     )).scalar_one_or_none()
     if pending is not None:
-        return {
-            "meeting_id": meeting_id,
-            "task_id": pending.id,
-            "status": pending.status.value,
-            "message": "会议纪要生成任务正在处理中",
-        }
+        raise HTTPException(status_code=409, detail="会议纪要生成进行中，请勿重复提交")
 
-    # 元数据先存（即使纪要还没生成），让 worker 能拿到
-    m.meeting_time = body.meeting_time
-    m.meeting_topic = body.meeting_topic
-    m.meeting_agenda = body.meeting_agenda
-    m.meeting_address = body.meeting_address
-    m.speaker_names = body.speaker_names
-    m.speaker_titles = body.speaker_titles
-    m.template_key = body.template_key
-    m.error_code = None
-    # 元数据更新与任务入队在同一事务提交
-    task = await _facade().task_queue_service.enqueue(
-        db, type=TaskType.GENERATE_MINUTES, meeting_id=meeting_id, commit=False,
-    )
-    await db.commit()
+    # 元数据更新与任务入队在同一事务提交（先入队，冲突时不污染元数据）
+    try:
+        task = await _facade().task_queue_service.enqueue(
+            db, type=TaskType.GENERATE_MINUTES, meeting_id=meeting_id, commit=False,
+        )
+        m.meeting_time = body.meeting_time
+        m.meeting_topic = body.meeting_topic
+        m.meeting_agenda = body.meeting_agenda
+        m.meeting_address = body.meeting_address
+        m.speaker_names = body.speaker_names
+        m.speaker_titles = body.speaker_titles
+        m.template_key = body.template_key
+        m.error_code = None
+        await db.commit()
+    except (DuplicateActiveTaskError, IntegrityError):
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="会议纪要生成进行中，请勿重复提交")
+    except OperationalError as e:
+        # MySQL 1213 并发死锁：回滚后按重复提交返回 409，其余数据库错误继续抛出
+        if not is_mysql_deadlock_error(e):
+            raise
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="会议纪要生成进行中，请勿重复提交")
 
     await _facade().record_action(
         actor=user_info, action="meeting.generate_minutes",

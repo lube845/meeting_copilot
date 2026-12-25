@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import get_current_user
@@ -14,6 +15,10 @@ from backend.core.database import get_db
 from backend.models.meeting import Meeting, MeetingStatus
 from backend.models.task_queue import TaskQueue, TaskStatus, TaskType
 from backend.models.user import User
+from backend.services.task_queue_service import (
+    DuplicateActiveTaskError,
+    is_mysql_deadlock_error,
+)
 from backend.schemas.meeting import (
     MeetingInitUploadRequest,
     MeetingInitUploadResponse,
@@ -175,9 +180,12 @@ async def upload_file(
         m.file_md5 = digest
         m.status = MeetingStatus.UPLOADED
         # 会议状态更新与任务入队在同一个事务提交，避免中间失败留下孤立状态
-        await _facade().task_queue_service.enqueue(
-            db, type=TaskType.TRANSCRIBE, meeting_id=meeting_id, commit=False,
-        )
+        try:
+            await _facade().task_queue_service.enqueue(
+                db, type=TaskType.TRANSCRIBE, meeting_id=meeting_id, commit=False,
+            )
+        except DuplicateActiveTaskError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         await db.commit()
 
         await _facade().record_action(
@@ -283,7 +291,7 @@ async def retranscribe_meeting(
     if not m.oss_object_key:
         raise HTTPException(status_code=400, detail="音频文件已丢失，请重新上传")
 
-    # 已有排队中/执行中的转写任务 → 直接返回，避免重复入队
+    # 已有排队中/执行中的转写任务 → 明确返回 409，避免重复入队
     pending = (await db.execute(
         select(TaskQueue).where(
             TaskQueue.meeting_id == meeting_id,
@@ -294,20 +302,25 @@ async def retranscribe_meeting(
         ).limit(1)
     )).scalar_one_or_none()
     if pending is not None:
-        return {
-            "meeting_id": meeting_id,
-            "task_id": pending.id,
-            "status": pending.status.value,
-            "message": "转写任务正在处理中",
-        }
+        raise HTTPException(status_code=409, detail="转写进行中，请勿重复提交")
 
-    m.status = MeetingStatus.UPLOADED
-    m.error_message = None
-    m.error_code = None
-    task = await _facade().task_queue_service.enqueue(
-        db, type=TaskType.TRANSCRIBE, meeting_id=meeting_id, commit=False,
-    )
-    await db.commit()
+    try:
+        task = await _facade().task_queue_service.enqueue(
+            db, type=TaskType.TRANSCRIBE, meeting_id=meeting_id, commit=False,
+        )
+        m.status = MeetingStatus.UPLOADED
+        m.error_message = None
+        m.error_code = None
+        await db.commit()
+    except (DuplicateActiveTaskError, IntegrityError):
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="转写进行中，请勿重复提交")
+    except OperationalError as e:
+        # MySQL 1213 并发死锁：回滚后按重复提交返回 409，其余数据库错误继续抛出
+        if not is_mysql_deadlock_error(e):
+            raise
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="转写进行中，请勿重复提交")
 
     await _facade().record_action(
         actor=user_info, action="meeting.retranscribe",
@@ -382,6 +395,7 @@ async def cancel_meeting_task(
         task.progress_text = "已取消"
         task.locked_by = None
         task.locked_at = None
+        task.active_lock_key = None
 
     if tasks:
         if m.meeting_minutes:

@@ -174,6 +174,10 @@ export default {
     detail: (errorCode) => request.get(`/admin/error-logs/${encodeURIComponent(errorCode)}`),
   },
 
+  health: {
+    get: () => request.get('/admin/health', { silent: true }),
+  },
+
   audit: {
     list: (params, config = {}) => request.get('/admin/audit-logs', { params, ...config }),
     actions: (config = {}) => request.get('/admin/audit-logs/actions', config),

@@ -106,6 +106,9 @@ async def init_db():
     # 兼容老库：meetings 表加归属账号列（数据隔离用）
     await _upgrade_meeting_owner_column()
 
+    # 兼容老库：task_queues 加活跃任务幂等锁列 + 唯一索引（防重复入队）
+    await _upgrade_task_active_lock_key()
+
     # seed 默认管理员
     await _seed_default_admin()
 
@@ -229,6 +232,75 @@ async def _upgrade_meeting_owner_column():
     except Exception as e:
         # 归属列/回填是关键升级步骤，失败必须暴露出来，不能假装启动成功
         logger.error(f"升级 meetings.owner_loginid 失败: {e}", exc_info=True)
+        raise
+
+
+async def _upgrade_task_active_lock_key():
+    """给老库的 task_queues 补上 active_lock_key 列、回填存量活跃任务并建唯一索引（幂等）
+
+    说明：SQLAlchemy Enum(TaskType) 默认把枚举成员名（TRANSCRIBE /
+    GENERATE_MINUTES）写入 MySQL enum，而服务层入队锁 key 使用 type.value
+    （transcribe / minutes），这里用 CASE 对齐成同一套 key，避免回填值与
+    新入队值不一致导致唯一索引失效。
+    """
+    try:
+        async with engine.begin() as conn:
+            existing = {
+                r[0] for r in (
+                    await conn.execute(text(
+                        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_queues'"
+                    ))
+                ).all()
+            }
+            if "active_lock_key" not in existing:
+                await conn.execute(text(
+                    "ALTER TABLE `task_queues` ADD COLUMN `active_lock_key` "
+                    "VARCHAR(64) NULL COMMENT '活跃任务幂等锁：{meeting_id}:{type}，终态置 NULL'"
+                ))
+                logger.info("task_queues.active_lock_key 已添加")
+
+            # 清理历史重复活跃行：同一 (meeting_id, type) 只保留最新一条，其余置 FAILED
+            await conn.execute(text(
+                "UPDATE `task_queues` t "
+                "JOIN ("
+                "  SELECT meeting_id, type, MAX(id) AS keep_id "
+                "  FROM `task_queues` "
+                "  WHERE status IN ('PENDING', 'RUNNING', 'RETRY') "
+                "  GROUP BY meeting_id, type "
+                "  HAVING COUNT(*) > 1"
+                ") d ON t.meeting_id = d.meeting_id AND t.type = d.type AND t.id <> d.keep_id "
+                "SET t.status = 'FAILED', t.active_lock_key = NULL, "
+                "    t.error_message = '检测到重复活跃任务，已自动终止', "
+                "    t.progress_text = '失败（重复活跃任务）' "
+                "WHERE t.status IN ('PENDING', 'RUNNING', 'RETRY')"
+            ))
+
+            # 回填活跃任务锁 key
+            await conn.execute(text(
+                "UPDATE `task_queues` SET `active_lock_key` = CONCAT("
+                "  `meeting_id`, ':', "
+                "  CASE `type` WHEN 'GENERATE_MINUTES' THEN 'minutes' ELSE LOWER(`type`) END"
+                ") WHERE `status` IN ('PENDING', 'RUNNING', 'RETRY') "
+                "AND `active_lock_key` IS NULL"
+            ))
+
+            indexes = {
+                r[0] for r in (
+                    await conn.execute(text(
+                        "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_queues'"
+                    ))
+                ).all()
+            }
+            if "uq_task_queues_active_lock" not in indexes:
+                await conn.execute(text(
+                    "ALTER TABLE `task_queues` ADD UNIQUE INDEX "
+                    "`uq_task_queues_active_lock` (`active_lock_key`)"
+                ))
+                logger.info("task_queues.uq_task_queues_active_lock 唯一索引已添加")
+    except Exception as e:
+        logger.error(f"升级 task_queues.active_lock_key 失败: {e}", exc_info=True)
         raise
 
 

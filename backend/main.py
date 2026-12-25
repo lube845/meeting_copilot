@@ -8,7 +8,7 @@ import time
 import traceback
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,7 +19,7 @@ from backend.core.auth_token import verify as verify_auth_token
 from backend.core.config import settings
 from backend.core.database import init_db
 from backend.services.oss_service import oss_service
-from backend.services import task_queue_service
+from backend.services import health_service, task_queue_service
 from backend.services.audit_service import _sanitize
 from backend.services.error_service import (
     cleanup_expired_error_logs,
@@ -38,7 +38,7 @@ from backend.api import (
     users_router,
 )
 from backend.api.audit_log import router as audit_log_router
-from backend.api.auth import router as auth_router
+from backend.api.auth import require_admin, router as auth_router
 from backend.api.error_log import router as error_log_router
 
 
@@ -306,7 +306,26 @@ async def validation_exception_handler(request, exc):
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "version": settings.APP_VERSION}
+    """结构化健康报告：进程活着就返回 HTTP 200，依赖降级用 status=degraded 表达"""
+    try:
+        return await health_service.get_health_report()
+    except Exception as e:
+        # 理论上 get_health_report 不会抛；这里再兜一层，避免 /health 500 触发容器误重启
+        logger.error(f"/health 探活异常: {e}", exc_info=True)
+        return {
+            "status": "degraded",
+            "boot_id": health_service.BOOT_ID,
+            "started_at": health_service.STARTED_AT,
+            "version": settings.APP_VERSION,
+            "degraded_components": list(health_service.DEPENDENCY_KEYS),
+            "components": {},
+        }
+
+
+@app.get("/api/v1/admin/health", dependencies=[Depends(require_admin)])
+async def admin_health_check():
+    """管理员后台首页展示的完整依赖状态"""
+    return await health_service.get_health_report()
 
 
 @app.get("/")

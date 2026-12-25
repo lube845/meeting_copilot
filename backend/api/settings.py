@@ -201,8 +201,9 @@ async def update_llm_config(body: LLMConfigRequest):
     if body.model is not None:
         updates.append(("LLM_MODEL", body.model, False))
     if body.api_endpoint is not None:
-        # SSRF 防护：写入前先校验目标 URL（LLM 侧此前缺失，ASR 侧有）
-        await _assert_service_url(body.api_endpoint, "LLM API URL")
+        # 空字符串允许清空地址回未配置状态；非空时严格做 SSRF 校验
+        if body.api_endpoint:
+            await _assert_service_url(body.api_endpoint, "LLM API URL")
         updates.append(("LLM_API_ENDPOINT", body.api_endpoint, False))
     if body.temperature is not None:
         updates.append(("LLM_TEMPERATURE", str(body.temperature), False))
@@ -274,8 +275,9 @@ async def get_asr_config():
 async def update_asr_config(body: ASRConfigRequest):
     """更新 ASR 配置（仅管理员）"""
     if body.api_url is not None:
-        # SSRF 防护：写入前先校验目标 URL
-        await _assert_service_url(body.api_url, "ASR API URL")
+        # 空字符串允许清空地址回未配置状态；非空时严格做 SSRF 校验
+        if body.api_url:
+            await _assert_service_url(body.api_url, "ASR API URL")
         await config_service.upsert_setting("ASR_API_URL", body.api_url)
     if body.api_key is not None and body.api_key != "***":
         await config_service.upsert_setting("ASR_API_KEY", body.api_key, is_secret=True)

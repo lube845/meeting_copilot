@@ -125,6 +125,7 @@
           size="small"
           type="primary"
           :loading="retrying"
+          :disabled="retrying || hasActiveTask"
           @click="emit('retry-transcribe')"
         >
           开始转写

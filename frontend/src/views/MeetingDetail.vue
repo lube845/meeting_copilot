@@ -102,7 +102,13 @@
             <span class="error-code-hint">请将编号反馈管理员</span>
           </div>
           <div v-if="canEdit" style="margin-top: 8px;">
-            <el-button size="small" type="primary" :loading="retrying" @click="handleRetryTranscribe">
+            <el-button
+              size="small"
+              type="primary"
+              :loading="retrying"
+              :disabled="retrying || hasActiveTask"
+              @click="handleRetryTranscribe"
+            >
               重新转写
             </el-button>
           </div>
@@ -136,7 +142,8 @@
             <el-button
               size="small"
               type="primary"
-              :disabled="!canGenerate || hasActiveTask"
+              :loading="generating"
+              :disabled="!canGenerate || hasActiveTask || generating"
               @click="handleGenerate"
             >
               重新生成纪要
@@ -288,7 +295,7 @@
               <el-button
                 type="primary"
                 :loading="generating"
-                :disabled="!canGenerate || hasActiveTask"
+                :disabled="!canGenerate || hasActiveTask || generating"
                 @click="handleGenerate"
                 style="width: 100%;"
               >
@@ -826,7 +833,7 @@ async function loadTemplates() {
 }
 
 async function handleGenerate() {
-  if (!canEdit.value) return
+  if (!canEdit.value || generating.value || hasActiveTask.value) return
   if (!canGenerate.value) {
     ElMessage.warning('请填写会议时间、主题并选择模板')
     return
@@ -866,7 +873,7 @@ async function handleGenerate() {
 }
 
 async function handleRetryTranscribe() {
-  if (!canEdit.value) return
+  if (!canEdit.value || retrying.value || hasActiveTask.value) return
   retrying.value = true
   try {
     // 复用已上传的音频重新入队「转写」任务（不是生成纪要）

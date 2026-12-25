@@ -47,6 +47,12 @@ class TaskQueue(Base):
         Integer, ForeignKey("meetings.id"), nullable=False, index=True,
         comment="关联会议 ID",
     )
+    # 活跃任务幂等锁：{meeting_id}:{type.value}，终态（success/failed/取消）置 NULL
+    # 数据库唯一索引兜底并发重复入队
+    active_lock_key = Column(
+        String(64), unique=True, nullable=True,
+        comment="活跃任务幂等锁：{meeting_id}:{type}，终态置 NULL",
+    )
 
     # —— 状态 ——
     status = Column(

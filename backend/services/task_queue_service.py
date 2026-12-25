@@ -25,7 +25,8 @@ from datetime import timedelta
 from typing import Optional
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -42,6 +43,33 @@ from backend.services.error_service import humanize_error, record_error
 
 
 CANCELLED_BY_USER_MESSAGE = "用户已取消"
+
+_ACTIVE_STATUSES = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRY)
+
+_DUPLICATE_ACTIVE_MESSAGES = {
+    TaskType.TRANSCRIBE: "转写进行中，请勿重复提交",
+    TaskType.GENERATE_MINUTES: "会议纪要生成进行中，请勿重复提交",
+}
+
+
+class DuplicateActiveTaskError(Exception):
+    """同一会议同一类型已有活跃任务（应用层检查或数据库唯一索引兜底）"""
+
+    def __init__(self, task_type: TaskType, message: Optional[str] = None):
+        self.task_type = task_type
+        self.message = message or _DUPLICATE_ACTIVE_MESSAGES.get(
+            task_type, "任务进行中，请勿重复提交"
+        )
+        super().__init__(self.message)
+
+
+def is_mysql_deadlock_error(exc: BaseException) -> bool:
+    """判断是否为 MySQL InnoDB 1213 死锁（并发入队时 UPDATE + INSERT 可能触发）"""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", None)
+    if args and args[0] == 1213:
+        return True
+    return "deadlock" in str(exc).lower()
 
 
 def _resolve_stack_trace(
@@ -99,9 +127,31 @@ async def enqueue(
 ) -> TaskQueue:
     """创建一条 PENDING 任务，立即返回。worker_loop 会自动认领
 
+    幂等控制：
+    - 应用层先查是否已有同会议同类型活跃任务（PENDING/RUNNING/RETRY）或
+      同 active_lock_key 任务，有则抛 DuplicateActiveTaskError
+    - 数据库层 active_lock_key 唯一索引兜底并发竞态，捕获 IntegrityError
+      回滚并转换为 DuplicateActiveTaskError
+
     commit=False 时只 flush 不提交，便于调用方把业务状态更新与入队放在
     同一个事务里原子提交（由调用方负责 commit/rollback）。
     """
+    lock_key = f"{meeting_id}:{type.value}"
+    existing = await db.execute(
+        select(TaskQueue.id).where(
+            or_(
+                TaskQueue.active_lock_key == lock_key,
+                and_(
+                    TaskQueue.meeting_id == meeting_id,
+                    TaskQueue.type == type,
+                    TaskQueue.status.in_(_ACTIVE_STATUSES),
+                ),
+            )
+        ).limit(1)
+    )
+    if existing.scalar_one_or_none() is not None:
+        raise DuplicateActiveTaskError(type)
+
     task = TaskQueue(
         type=type,
         meeting_id=meeting_id,
@@ -111,14 +161,37 @@ async def enqueue(
         progress=0,
         progress_text="等待执行",
         error_code=None,
+        active_lock_key=lock_key,
         next_run_at=get_current_time(),
     )
     db.add(task)
-    if commit:
-        await db.commit()
-        await db.refresh(task)
-    else:
-        await db.flush()
+    try:
+        if commit:
+            await db.commit()
+            await db.refresh(task)
+        else:
+            await db.flush()
+    except IntegrityError as exc:
+        # 并发竞态穿透应用层校验：由 MySQL 唯一索引拦截
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        logger.warning(
+            f"task_queue enqueue 并发冲突被唯一索引拦截: type={type.value} meeting_id={meeting_id}"
+        )
+        raise DuplicateActiveTaskError(type) from exc
+    except OperationalError as exc:
+        if not is_mysql_deadlock_error(exc):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        logger.warning(
+            f"task_queue enqueue 并发死锁被拦截: type={type.value} meeting_id={meeting_id}"
+        )
+        raise DuplicateActiveTaskError(type) from exc
     logger.info(f"task_queue enqueue: id={task.id} type={type.value} meeting_id={meeting_id}")
     return task
 
@@ -230,6 +303,7 @@ async def recover_running_tasks() -> int:
                     task.progress_text = "进程重启，任务已重新排队"
                 else:
                     task.status = TaskStatus.FAILED
+                    task.active_lock_key = None
                     task.progress_text = "失败（进程重启时已达最大尝试次数）"
                     raw_error = task.error_message or "进程重启导致任务中断"
                     source = f"task.{task.type.value}"
@@ -352,6 +426,7 @@ async def mark_success(task_id: int) -> None:
             task.error_code = None
             task.locked_by = None
             task.locked_at = None
+            task.active_lock_key = None
     logger.info(f"task_queue_worker task_id={task_id} success")
 
 
@@ -366,6 +441,7 @@ async def _mark_failed_by_id(task_id: int, error: str) -> None:
             task.progress_text = "失败"
             task.locked_by = None
             task.locked_at = None
+            task.active_lock_key = None
     logger.error(f"task_queue_worker task_id={task_id} failed: {error}")
 
 
@@ -443,6 +519,7 @@ async def mark_retry_or_failed(
                 task.error_code = error_code
                 task.locked_by = None
                 task.locked_at = None
+                task.active_lock_key = None
                 logger.error(
                     f"task_queue_worker task_id={task_id} failed (exhausted): {error}"
                 )

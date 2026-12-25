@@ -48,6 +48,75 @@
       </el-col>
     </el-row>
 
+    <!-- 系统依赖状态（仅管理员可见） -->
+    <el-row v-if="isAdmin" :gutter="20" class="health-row">
+      <el-col :span="24">
+        <el-card class="health-card" v-loading="healthLoading">
+          <template #header>
+            <div class="card-header">
+              <span class="card-title">系统依赖状态</span>
+              <div class="health-header-actions">
+                <el-tag
+                  v-if="health"
+                  :type="health.status === 'ok' ? 'success' : 'danger'"
+                  effect="dark"
+                  size="small"
+                >
+                  {{ health.status === 'ok' ? '正常' : '降级' }}
+                </el-tag>
+                <el-button
+                  size="small"
+                  text
+                  :loading="healthLoading"
+                  @click="loadHealth"
+                >
+                  刷新探活
+                </el-button>
+              </div>
+            </div>
+          </template>
+          <template v-if="health">
+            <div class="health-meta">
+              <span>版本 <strong class="mc-nums">{{ health.version }}</strong></span>
+              <span>进程标识 <code class="health-boot-id">{{ health.boot_id }}</code></span>
+              <span>启动时间 {{ health.started_at }}</span>
+            </div>
+            <div class="health-deps">
+              <div
+                v-for="item in healthItems"
+                :key="item.key"
+                class="health-dep"
+                :class="{ 'is-error': item.data?.status === 'error' }"
+              >
+                <div class="health-dep-head">
+                  <span class="health-dep-name">{{ item.label }}</span>
+                  <el-tag :type="depTagType(item.data?.status)" size="small">
+                    {{ depStatusLabel(item.data?.status) }}
+                  </el-tag>
+                </div>
+                <div class="health-dep-detail">
+                  {{ item.data?.detail || '—' }}
+                </div>
+                <div
+                  v-if="item.data?.latency_ms !== undefined"
+                  class="health-dep-latency mc-nums"
+                >
+                  耗时 {{ item.data.latency_ms }} ms
+                </div>
+              </div>
+            </div>
+          </template>
+          <el-alert
+            v-else-if="healthError"
+            :title="healthError"
+            type="error"
+            show-icon
+            :closable="false"
+          />
+        </el-card>
+      </el-col>
+    </el-row>
+
     <!-- 最近会议 -->
     <el-row :gutter="20" class="recent-row">
       <el-col :span="24">
@@ -104,9 +173,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { FileText, FileCheck, Users, TriangleAlert, ArrowRight } from 'lucide-vue-next'
 import { formatDate } from '@/utils/timezone'
+import { getUserInfo } from '@/utils/auth'
 import api from '@/api'
 
 const stats = reactive({
@@ -120,6 +190,57 @@ const stats = reactive({
 })
 const recent = ref([])
 const loading = ref(false)
+
+// 系统依赖状态（仅管理员展示；普通用户不请求也不展示卡片）
+const isAdmin = computed(() => !!getUserInfo()?.is_admin)
+const health = ref(null)
+const healthLoading = ref(false)
+const healthError = ref('')
+
+const DEP_LABELS = {
+  mysql: 'MySQL',
+  minio: 'MinIO',
+  asr: 'ASR',
+  llm: 'LLM',
+}
+
+const healthItems = computed(() => {
+  const h = health.value
+  if (!h) return []
+  return Object.keys(DEP_LABELS).map((key) => ({
+    key,
+    label: DEP_LABELS[key],
+    data: h.components?.[key] || h[key] || null,
+  }))
+})
+
+function depStatusLabel(s) {
+  if (s === 'ok') return '正常'
+  if (s === 'unconfigured') return '未配置'
+  if (s === 'error') return '异常'
+  return s || '未知'
+}
+
+function depTagType(s) {
+  if (s === 'ok') return 'success'
+  if (s === 'unconfigured') return 'info'
+  if (s === 'error') return 'danger'
+  return 'info'
+}
+
+async function loadHealth() {
+  if (!isAdmin.value) return
+  healthLoading.value = true
+  healthError.value = ''
+  try {
+    health.value = await api.health.get()
+  } catch (e) {
+    health.value = null
+    healthError.value = e?.response?.data?.detail || '探活请求失败'
+  } finally {
+    healthLoading.value = false
+  }
+}
 
 function statusLabel(s) {
   const m = {
@@ -160,6 +281,7 @@ async function loadData() {
 
 onMounted(() => {
   loadData()
+  if (isAdmin.value) loadHealth()
 })
 </script>
 
@@ -236,5 +358,90 @@ onMounted(() => {
   font-weight: 700;
   font-size: 15.5px;
   color: var(--mc-ink);
+}
+
+.health-row {
+  margin-bottom: 20px;
+}
+
+.health-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.health-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  font-size: 12.5px;
+  color: var(--mc-muted);
+  margin-bottom: 16px;
+}
+
+.health-meta strong {
+  color: var(--mc-ink);
+  font-weight: 600;
+}
+
+.health-boot-id {
+  font-family: var(--mc-font-mono, ui-monospace, monospace);
+  color: var(--mc-ink);
+}
+
+.health-deps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.health-dep {
+  border: 1px solid var(--mc-hairline);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--mc-surface, transparent);
+  transition: border-color var(--mc-duration) var(--mc-ease);
+}
+
+.health-dep.is-error {
+  border-color: var(--mc-danger);
+  background: var(--mc-accent-soft);
+}
+
+.health-dep-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.health-dep-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--mc-ink);
+}
+
+.health-dep-detail {
+  font-size: 12.5px;
+  color: var(--mc-muted);
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.health-dep.is-error .health-dep-detail {
+  color: var(--mc-danger);
+  font-weight: 600;
+}
+
+.health-dep-latency {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--mc-muted);
+}
+
+@media (max-width: 960px) {
+  .health-deps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 </style>

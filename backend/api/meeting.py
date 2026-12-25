@@ -947,6 +947,9 @@ async def update_transcript(
     """在线编辑并保存转写全文（导出 Word 时读取最新内容）"""
     m = await load_visible_meeting(db, meeting_id, user_info)
     m.transcript_markdown = body.transcript_markdown
+    if (body.transcript_markdown or "").strip() and m.status == MeetingStatus.UPLOADED:
+        m.status = MeetingStatus.TRANSCRIBED
+        m.error_message = None
     await db.commit()
     await record_action(
         actor=user_info, action="meeting.update_transcript",
@@ -976,8 +979,13 @@ async def update_minutes(
         new_content=body.meeting_minutes,
     )
     m.meeting_minutes = body.meeting_minutes
-    if (body.meeting_minutes or "").strip() and m.status == MeetingStatus.TRANSCRIBED:
+    if (body.meeting_minutes or "").strip() and m.status in (
+        MeetingStatus.UPLOADED,
+        MeetingStatus.TRANSCRIBED,
+        MeetingStatus.FAILED,
+    ):
         m.status = MeetingStatus.READY
+        m.error_message = None
     await db.commit()
     await record_action(
         actor=user_info, action="meeting.update_minutes",

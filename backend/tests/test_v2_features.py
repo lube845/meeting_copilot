@@ -819,6 +819,123 @@ class MinutesHistoryTests(unittest.TestCase):
         self.assertGreaterEqual(db.commits, 1)
         self.assertEqual(rec.await_args.kwargs["action"], "meeting.update_minutes")
 
+    def test_put_transcript_uploaded_advances_to_transcribed_and_clears_error(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _meeting(
+            status=MeetingStatus.UPLOADED,
+            error_message="上传后遗留错误",
+            transcript_markdown="",
+        )
+        db = _V2Db(meeting=m)
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(meeting, "record_action", new=AsyncMock()):
+            asyncio.run(
+                meeting.update_transcript(
+                    meeting_id=7,
+                    body=meeting.MeetingTranscriptUpdateRequest(
+                        transcript_markdown="# 手动转写"
+                    ),
+                    request=None,
+                    db=db,
+                    user_info={"loginid": "u1"},
+                )
+            )
+
+        self.assertEqual(m.status, MeetingStatus.TRANSCRIBED)
+        self.assertIsNone(m.error_message)
+        self.assertGreaterEqual(db.commits, 1)
+
+    def test_put_transcript_blank_content_does_not_advance_status(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _meeting(
+            status=MeetingStatus.UPLOADED,
+            error_message="保留错误",
+            transcript_markdown="",
+        )
+        db = _V2Db(meeting=m)
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(meeting, "record_action", new=AsyncMock()):
+            asyncio.run(
+                meeting.update_transcript(
+                    meeting_id=7,
+                    body=meeting.MeetingTranscriptUpdateRequest(
+                        transcript_markdown="   "
+                    ),
+                    request=None,
+                    db=db,
+                    user_info={"loginid": "u1"},
+                )
+            )
+
+        self.assertEqual(m.status, MeetingStatus.UPLOADED)
+        self.assertEqual(m.error_message, "保留错误")
+
+    def test_put_minutes_advances_to_ready_from_uploaded_transcribed_or_failed(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        for initial_status in (
+            MeetingStatus.UPLOADED,
+            MeetingStatus.TRANSCRIBED,
+            MeetingStatus.FAILED,
+        ):
+            with self.subTest(initial=initial_status):
+                m = _meeting(
+                    status=initial_status,
+                    error_message="旧错误",
+                    meeting_minutes="",
+                )
+                db = _V2Db(meeting=m)
+                with patch.object(
+                    meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+                ), patch.object(meeting, "record_action", new=AsyncMock()):
+                    asyncio.run(
+                        meeting.update_minutes(
+                            meeting_id=7,
+                            body=meeting.MeetingMinutesUpdateRequest(
+                                meeting_minutes="# 手动纪要"
+                            ),
+                            request=None,
+                            db=db,
+                            user_info={"loginid": "u1"},
+                        )
+                    )
+
+                self.assertEqual(m.status, MeetingStatus.READY)
+                self.assertIsNone(m.error_message)
+
+    def test_put_minutes_blank_content_does_not_advance_status(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _meeting(
+            status=MeetingStatus.TRANSCRIBED,
+            error_message="保留错误",
+            meeting_minutes="",
+        )
+        db = _V2Db(meeting=m)
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(meeting, "record_action", new=AsyncMock()):
+            asyncio.run(
+                meeting.update_minutes(
+                    meeting_id=7,
+                    body=meeting.MeetingMinutesUpdateRequest(meeting_minutes=""),
+                    request=None,
+                    db=db,
+                    user_info={"loginid": "u1"},
+                )
+            )
+
+        self.assertEqual(m.status, MeetingStatus.TRANSCRIBED)
+        self.assertEqual(m.error_message, "保留错误")
+
     def test_worker_minutes_snapshots_before_overwrite(self):
         from backend.models.task_queue import TaskQueue, TaskStatus, TaskType
         from backend.models.meeting import MeetingStatus, MeetingMinutesHistory
@@ -1861,6 +1978,19 @@ class SettingsPromptTests(unittest.TestCase):
         self.assertIn("{speaker_cnt}", extract["user_prompt"])
         self.assertIn("{transcript}", extract["placeholders"])
         self.assertIn("{speaker_cnt}", extract["placeholders"])
+        minutes = by_key["prompt_meeting_minutes"]
+        self.assertEqual(
+            minutes["placeholders"],
+            [
+                "{meeting_time}",
+                "{meeting_topic}",
+                "{meeting_agenda}",
+                "{meeting_address}",
+                "{speaker_map}",
+                "{filled_template}",
+                "{transcript}",
+            ],
+        )
 
     def test_put_prompt_rejects_invalid_key_with_404(self):
         from fastapi import HTTPException
@@ -2020,6 +2150,27 @@ class SettingsPromptTests(unittest.TestCase):
         self.assertIn("说话人数=3", kwargs["prompt"])
         self.assertIn("转写=这是转写内容", kwargs["prompt"])
         self.assertIn("{unknown}", kwargs["prompt"])
+
+    def test_extract_meeting_info_respects_empty_custom_system_prompt(self):
+        from backend.models.system_settings import SystemSettings
+        from backend.services import meeting_service
+        from backend.services import config_service as cs_mod
+
+        store = {
+            "prompt_extract_info_system": SystemSettings(
+                key="prompt_extract_info_system", value=""
+            ),
+        }
+        with patch.object(
+            cs_mod, "AsyncSessionLocal", new=lambda: _FakeSettingsSession(store)
+        ), patch.object(
+            meeting_service.llm_service,
+            "call_json",
+            new=AsyncMock(return_value={}),
+        ) as call_json:
+            asyncio.run(meeting_service.extract_meeting_info("转写", speaker_cnt=0))
+
+        self.assertEqual(call_json.await_args.kwargs["system_message"], "")
 
     def test_prompt_audit_routes_skip_middleware(self):
         from starlette.requests import Request

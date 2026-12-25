@@ -186,7 +186,11 @@ async def extract_meeting_info(transcript: str, speaker_cnt: int = 0) -> dict:
     text = _truncate_transcript(transcript or "")
     count = max(0, int(speaker_cnt or 0))
     tmpl = await config_service.get_prompt("prompt_extract_info")
-    system_message = tmpl.get("system_prompt") or EXTRACT_INFO_SYSTEM_PROMPT
+    system_message = (
+        tmpl.get("system_prompt")
+        if tmpl.get("system_prompt") is not None
+        else EXTRACT_INFO_SYSTEM_PROMPT
+    )
     prompt = render_prompt_template(
         tmpl.get("user_prompt", ""),
         {"speaker_cnt": str(count), "transcript": text},

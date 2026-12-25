@@ -63,7 +63,15 @@ PROMPT_META = {
     "prompt_meeting_minutes": {
         "label": "会议纪要生成",
         "description": "用于根据已填写的会议纪要模板与转写全文生成完整会议纪要。",
-        "placeholders": ["{filled_template}", "{speaker_map}", "{transcript}"],
+        "placeholders": [
+            "{meeting_time}",
+            "{meeting_topic}",
+            "{meeting_agenda}",
+            "{meeting_address}",
+            "{speaker_map}",
+            "{filled_template}",
+            "{transcript}",
+        ],
     },
     "prompt_extract_info": {
         "label": "AI 信息提取",

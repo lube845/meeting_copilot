@@ -172,6 +172,7 @@
                 type="textarea"
                 :rows="6"
                 placeholder="系统提示词"
+                :readonly="!isAdmin"
               />
             </div>
 
@@ -183,10 +184,11 @@
                 :rows="14"
                 class="prompt-textarea"
                 placeholder="用户提示词"
+                :readonly="!isAdmin"
               />
             </div>
 
-            <div class="prompt-actions">
+            <div class="prompt-actions" v-if="isAdmin">
               <el-button
                 type="primary"
                 :loading="savingPromptKey === p.key"
@@ -506,9 +508,11 @@ function insertPlaceholder(key, placeholder) {
   const form = promptForms[key]
   if (!form) return
   const current = form.user_prompt || ''
-  if (!current.includes(placeholder)) {
-    form.user_prompt = current ? `${current}\n${placeholder}` : placeholder
+  if (current.includes(placeholder)) {
+    ElMessage.info(`${placeholder} 已存在`)
+    return
   }
+  form.user_prompt = current ? `${current}\n${placeholder}` : placeholder
   ElMessage.success(`已插入 ${placeholder}`)
 }
 

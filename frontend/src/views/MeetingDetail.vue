@@ -773,7 +773,7 @@ async function loadData() {
     const titles = Array.isArray(m.speaker_titles) ? m.speaker_titles : []
     form.speaker_names = Array.from({ length: cnt }, (_, i) => names[i] || '')
     form.speaker_titles = Array.from({ length: cnt }, (_, i) => titles[i] || '')
-    form.template_key = m.template_key || ''
+    form.template_key = m.template_key || Object.keys(templates.value)[0] || ''
 
     // 加载音频播放地址（短效票据代理 URL）
     if (m.has_audio) {

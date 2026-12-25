@@ -99,6 +99,21 @@ def _hash_stream(file_obj) -> tuple[str, int]:
     return md5.hexdigest(), total
 
 
+async def _safe_rollback(db: AsyncSession) -> None:
+    try:
+        await db.rollback()
+    except Exception:
+        pass
+
+
+async def _cleanup_uploaded_object(object_key: str) -> None:
+    """入队/提交失败时回收刚上传的 MinIO 对象，避免孤儿对象残留"""
+    try:
+        await _facade().oss_service.delete_file(object_key)
+    except Exception as e:
+        logger.warning(f"清理上传失败的 MinIO 对象失败 {object_key}: {e}")
+
+
 @router.post("/{meeting_id}/upload")
 async def upload_file(
     meeting_id: int,
@@ -128,6 +143,7 @@ async def upload_file(
         )
 
     object_key = _facade().oss_service.generate_object_key(upload_file.filename or m.file_name)
+    uploaded = False
 
     try:
         # 先分块算 MD5/大小（流式，不占内存），再流式上传到 MinIO
@@ -173,6 +189,7 @@ async def upload_file(
             total,
             content_type=upload_file.content_type or "audio/mpeg",
         )
+        uploaded = True
 
         m.oss_object_key = object_key
         m.oss_bucket = _facade().oss_service.bucket
@@ -184,9 +201,21 @@ async def upload_file(
             await _facade().task_queue_service.enqueue(
                 db, type=TaskType.TRANSCRIBE, meeting_id=meeting_id, commit=False,
             )
-        except DuplicateActiveTaskError as e:
-            raise HTTPException(status_code=409, detail=str(e))
-        await db.commit()
+            await db.commit()
+        except (DuplicateActiveTaskError, IntegrityError) as e:
+            await _safe_rollback(db)
+            await _cleanup_uploaded_object(object_key)
+            detail = (
+                str(e) if isinstance(e, DuplicateActiveTaskError)
+                else "转写进行中，请勿重复提交"
+            )
+            raise HTTPException(status_code=409, detail=detail)
+        except OperationalError as e:
+            if not is_mysql_deadlock_error(e):
+                raise
+            await _safe_rollback(db)
+            await _cleanup_uploaded_object(object_key)
+            raise HTTPException(status_code=409, detail="转写进行中，请勿重复提交")
 
         await _facade().record_action(
             actor=user_info, action="meeting.upload",
@@ -201,10 +230,9 @@ async def upload_file(
         raise
     except Exception as e:
         logger.error(f"上传会议 {meeting_id} 失败: {e}", exc_info=True)
-        try:
-            await db.rollback()
-        except Exception:
-            pass
+        await _safe_rollback(db)
+        if uploaded:
+            await _cleanup_uploaded_object(object_key)
         try:
             m2 = await db.get(Meeting, meeting_id)
             if m2 is not None and not m2.oss_object_key:

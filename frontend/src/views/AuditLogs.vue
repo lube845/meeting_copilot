@@ -307,7 +307,7 @@ async function handleExport() {
       params.end_time = filters.dateRange[1]
     }
     params.include_page_view = !filters.writeOnly
-    const blob = await api.audit.export(params, { silent: true })
+    const blob = await api.audit.export(params)
     downloadFile(blob, `audit_logs_${Date.now()}.csv`, 'text/csv')
     ElMessage.success('导出成功')
   } catch (e) {

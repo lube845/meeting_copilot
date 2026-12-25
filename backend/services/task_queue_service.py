@@ -39,7 +39,11 @@ from backend.services.meeting_service import generate_minutes, snapshot_meeting_
 from backend.services.oss_service import oss_service
 from backend.services.template_service import load_templates
 from backend.services.audit_service import record_action
-from backend.services.error_service import humanize_error, record_error
+from backend.services.error_service import (
+    generate_error_code,
+    humanize_error,
+    record_error,
+)
 
 
 CANCELLED_BY_USER_MESSAGE = "用户已取消"
@@ -289,6 +293,7 @@ async def recover_running_tasks() -> int:
     重启会把其他实例正在跑的任务抢回来。
     """
     recovered = 0
+    pending_error_records: list[dict] = []
     async with AsyncSessionLocal() as session:
         async with session.begin():
             rows = (await session.execute(
@@ -312,22 +317,24 @@ async def recover_running_tasks() -> int:
                         if raw_error == "进程重启导致任务中断"
                         else humanize_error(raw_error, source=source)
                     )
-                    error_code = await record_error(
-                        source=source,
-                        category="task",
-                        meeting_id=task.meeting_id,
-                        task_id=task.id,
-                        exception_type="TaskInterrupted",
-                        exception_message=raw_error,
-                        user_message=human_reason,
-                        request_summary={
+                    error_code = generate_error_code()
+                    pending_error_records.append({
+                        "source": source,
+                        "category": "task",
+                        "meeting_id": task.meeting_id,
+                        "task_id": task.id,
+                        "exception_type": "TaskInterrupted",
+                        "exception_message": raw_error,
+                        "user_message": human_reason,
+                        "request_summary": {
                             "task_type": task.type.value,
                             "attempts": task.attempts,
                             "max_attempts": task.max_attempts,
                             "recovered_on_startup": True,
                         },
-                        is_final=True,
-                    )
+                        "is_final": True,
+                        "error_code": error_code,
+                    })
                     task.error_message = human_reason
                     task.error_code = error_code
                     m = await session.get(Meeting, task.meeting_id)
@@ -344,6 +351,9 @@ async def recover_running_tasks() -> int:
                             m.error_message = human_reason
                             m.error_code = error_code
                 recovered += 1
+    # 事务提交后再写错误追踪：不在业务 AsyncSession 上下文内嵌套新 session
+    for record in pending_error_records:
+        await record_error(**record)
     if recovered:
         logger.warning(f"启动时回收了 {recovered} 个遗留 RUNNING 任务")
     return recovered
@@ -460,6 +470,7 @@ async def mark_retry_or_failed(
     """
     final_failed = False
     task_type: Optional[TaskType] = None
+    error_record: Optional[dict] = None
     async with AsyncSessionLocal() as session:
         async with session.begin():
             task = await session.get(TaskQueue, task_id)
@@ -480,23 +491,25 @@ async def mark_retry_or_failed(
             exception_type = type(exc).__name__ if exc is not None else None
             is_final = task.attempts >= task.max_attempts
 
-            error_code = await record_error(
-                source=source,
-                category="task",
-                meeting_id=meeting_id,
-                task_id=task_id,
-                exception_type=exception_type,
-                exception_message=error,
-                user_message=human_reason,
-                stack_trace=resolved_stack,
-                request_summary={
+            error_code = generate_error_code()
+            error_record = {
+                "source": source,
+                "category": "task",
+                "meeting_id": meeting_id,
+                "task_id": task_id,
+                "exception_type": exception_type,
+                "exception_message": error,
+                "user_message": human_reason,
+                "stack_trace": resolved_stack,
+                "request_summary": {
                     "task_type": task_type.value,
                     "attempts": task.attempts,
                     "max_attempts": task.max_attempts,
                     "status": task.status.value if task.status else None,
                 },
-                is_final=is_final,
-            )
+                "is_final": is_final,
+                "error_code": error_code,
+            }
 
             if task.attempts < task.max_attempts:
                 task.status = TaskStatus.RETRY
@@ -543,6 +556,10 @@ async def mark_retry_or_failed(
                         m.error_message = human_reason
                         m.error_code = error_code
                 final_failed = True
+
+    # 事务提交后再写错误追踪：不在业务 AsyncSession 上下文内嵌套打开新 session
+    if error_record is not None:
+        await record_error(**error_record)
 
     # 事务外写审计：不在业务 AsyncSession 上下文内嵌套打开新 session
     if final_failed and task_type is not None:

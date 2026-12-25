@@ -186,7 +186,7 @@ async def record_error(
             task_id=task_id,
             exception_type=(str(exception_type)[:120] if exception_type else None),
             exception_message=(
-                str(exception_message)[:60000] if exception_message else None
+                str(exception_message)[:16000] if exception_message else None
             ),
             user_message=(str(user_message)[:300] if user_message else None),
             stack_trace=stack_trace,

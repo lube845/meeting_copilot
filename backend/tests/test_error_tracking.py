@@ -87,6 +87,46 @@ class _CaptureSession:
         self.commits += 1
 
 
+class _NoopTxn:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _OuterTrackingSession:
+    """记录外层 Session 上下文是否已退出，用于验证 record_error 不在事务内调用"""
+
+    def __init__(self, state):
+        self.state = state
+        self.active = False
+
+    async def __aenter__(self):
+        self.active = True
+        return self
+
+    async def __aexit__(self, *args):
+        self.active = False
+        return False
+
+    def begin(self):
+        return _NoopTxn()
+
+    async def get(self, model, ident, **kwargs):
+        from backend.models.meeting import Meeting
+        from backend.models.task_queue import TaskQueue
+
+        if model is TaskQueue:
+            return self.state.get("task")
+        if model is Meeting:
+            return self.state.get("meeting")
+        return None
+
+    async def execute(self, stmt):
+        return self.state.get("result") or _Result([])
+
+
 class ErrorCodeAndHumanizeTests(unittest.TestCase):
     def test_generate_error_code_format_and_uniqueness(self):
         from backend.services.error_service import generate_error_code
@@ -181,10 +221,11 @@ class RecordErrorTests(unittest.TestCase):
                         "password": "p@ssw0rd",
                         "api_key": "sk-secret",
                         "token": "tok-123",
+                        "ticket": "hmac-ticket-secret",
                         "secret": "s3cr3t",
                         "authorization": "Bearer abc",
                         "normal": "keep-me",
-                        "nested": {"password": "inner", "name": "n"},
+                        "nested": {"password": "inner", "ticket": "nested-ticket", "name": "n"},
                         "items": [{"token": "t1"}],
                     },
                 )
@@ -200,20 +241,44 @@ class RecordErrorTests(unittest.TestCase):
         summary = row.request_summary
         self.assertEqual(summary["normal"], "keep-me")
         self.assertEqual(summary["nested"]["name"], "n")
+        self.assertEqual(summary["ticket"], "***")
+        self.assertEqual(summary["nested"]["ticket"], "***")
         for value in (
             summary["password"],
             summary["api_key"],
             summary["token"],
+            summary["ticket"],
             summary["secret"],
             summary["authorization"],
             summary["nested"]["password"],
+            summary["nested"]["ticket"],
             summary["items"][0]["token"],
         ):
-            self.assertNotIn(value, ("p@ssw0rd", "sk-secret", "tok-123", "s3cr3t", "Bearer abc", "inner", "t1"))
+            self.assertIn(value, ("***",))
+            self.assertNotIn(value, ("p@ssw0rd", "sk-secret", "tok-123", "hmac-ticket-secret", "s3cr3t", "Bearer abc", "inner", "nested-ticket", "t1"))
         serialized = str(summary)
-        for leaked in ("p@ssw0rd", "sk-secret", "tok-123", "s3cr3t", "Bearer abc", "inner", "t1"):
+        for leaked in ("p@ssw0rd", "sk-secret", "tok-123", "hmac-ticket-secret", "s3cr3t", "Bearer abc", "inner", "nested-ticket", "t1"):
             self.assertNotIn(leaked, serialized)
         self.assertEqual(session.commits, 1)
+
+    def test_record_error_truncates_exception_message_to_16000(self):
+        from backend.services import error_service
+
+        session = _CaptureSession()
+        long_message = "x" * 20000
+        with patch.object(error_service, "AsyncSessionLocal", lambda: session):
+            asyncio.run(
+                error_service.record_error(
+                    source="POST /api/v1/meetings/5/upload",
+                    category="http",
+                    exception_type="RuntimeError",
+                    exception_message=long_message,
+                )
+            )
+
+        row = session.added[0]
+        self.assertEqual(len(row.exception_message), 16000)
+        self.assertEqual(row.exception_message, "x" * 16000)
 
     def test_record_error_returns_code_when_database_write_fails(self):
         from backend.services import error_service
@@ -446,6 +511,83 @@ class SyncHttpErrorTests(unittest.TestCase):
         self.assertIn(RequestValidationError, main.app.exception_handlers)
         self.assertIn(Exception, main.app.exception_handlers)
 
+    def test_main_app_cors_exposes_error_code_and_content_disposition(self):
+        from fastapi.testclient import TestClient
+        from backend import main
+        from backend.core.config import settings
+
+        origin = settings.cors_origins_list[0]
+        resp = TestClient(main.app).get("/", headers={"Origin": origin})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("access-control-allow-origin"), origin)
+        expose = resp.headers.get("access-control-expose-headers", "")
+        self.assertIn("X-Error-Code", expose)
+        self.assertIn("Content-Disposition", expose)
+
+    def test_global_500_preserves_cors_headers_for_allowed_origin(self):
+        from fastapi import FastAPI
+        from fastapi.middleware.cors import CORSMiddleware
+        from backend import main
+        from backend.core.config import settings
+
+        app = FastAPI()
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins_list,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["X-Error-Code", "Content-Disposition"],
+        )
+
+        @app.get("/boom")
+        async def boom():
+            raise RuntimeError("boom")
+
+        app.add_exception_handler(Exception, main.global_exception_handler)
+        origin = settings.cors_origins_list[0]
+        code = "ERR-20261225-CORS01"
+        with patch.object(main, "record_error", new=AsyncMock(return_value=code)):
+            resp = self._client(app).get("/boom", headers={"Origin": origin})
+
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.headers["access-control-allow-origin"], origin)
+        self.assertEqual(resp.headers["access-control-allow-credentials"], "true")
+        expose = resp.headers["access-control-expose-headers"]
+        self.assertIn("X-Error-Code", expose)
+        self.assertIn("Content-Disposition", expose)
+        self.assertEqual(resp.headers["X-Error-Code"], code)
+
+    def test_global_500_does_not_echo_disallowed_origin(self):
+        from fastapi import FastAPI
+        from fastapi.middleware.cors import CORSMiddleware
+        from backend import main
+        from backend.core.config import settings
+
+        app = FastAPI()
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins_list,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["X-Error-Code", "Content-Disposition"],
+        )
+
+        @app.get("/boom")
+        async def boom():
+            raise RuntimeError("boom")
+
+        app.add_exception_handler(Exception, main.global_exception_handler)
+        with patch.object(main, "record_error", new=AsyncMock(return_value="ERR-20261225-CORS02")):
+            resp = self._client(app).get(
+                "/boom", headers={"Origin": "https://evil.example"}
+            )
+
+        self.assertEqual(resp.status_code, 500)
+        self.assertNotIn("access-control-allow-origin", resp.headers)
+        self.assertNotIn("access-control-expose-headers", resp.headers)
+
 
 class AsyncTaskErrorTests(unittest.TestCase):
     @staticmethod
@@ -458,10 +600,15 @@ class AsyncTaskErrorTests(unittest.TestCase):
                 return False
 
         class FakeSession:
+            def __init__(self):
+                self.active = False
+
             async def __aenter__(self):
+                self.active = True
                 return self
 
             async def __aexit__(self, *args):
+                self.active = False
                 return False
 
             def begin(self):
@@ -519,8 +666,17 @@ class AsyncTaskErrorTests(unittest.TestCase):
             transcript_markdown=None,
         )
         session = self._fake_session(task, meeting)
+        code = "ERR-20261225-RET001"
+        observed_active = []
+
+        async def _record_error(**kwargs):
+            observed_active.append(session.active)
+            return kwargs.get("error_code")
+
         with patch.object(tq, "AsyncSessionLocal", lambda: session), patch.object(
-            tq, "record_error", new=AsyncMock(return_value="ERR-20261225-RET001")
+            tq, "generate_error_code", return_value=code
+        ), patch.object(
+            tq, "record_error", new=AsyncMock(side_effect=_record_error)
         ) as rec, patch.object(tq, "record_action", new=AsyncMock()) as rec_audit:
             asyncio.run(
                 tq.mark_retry_or_failed(
@@ -538,9 +694,11 @@ class AsyncTaskErrorTests(unittest.TestCase):
         self.assertEqual(meeting.status, MeetingStatus.TRANSCRIBING)
         self.assertIsNone(meeting.error_code)
         rec.assert_awaited_once()
+        self.assertEqual(observed_active, [False])
         kwargs = rec.await_args.kwargs
         self.assertEqual(kwargs["category"], "task")
         self.assertEqual(kwargs["source"], "task.transcribe")
+        self.assertEqual(kwargs["error_code"], code)
         self.assertIs(kwargs["is_final"], False)
         self.assertEqual(kwargs["meeting_id"], 7)
         self.assertEqual(kwargs["task_id"], 11)
@@ -578,8 +736,16 @@ class AsyncTaskErrorTests(unittest.TestCase):
         )
         code = "ERR-20261225-FIN001"
         session = self._fake_session(task, meeting)
+        observed_active = []
+
+        async def _record_error(**kwargs):
+            observed_active.append(session.active)
+            return kwargs.get("error_code")
+
         with patch.object(tq, "AsyncSessionLocal", lambda: session), patch.object(
-            tq, "record_error", new=AsyncMock(return_value=code)
+            tq, "generate_error_code", return_value=code
+        ), patch.object(
+            tq, "record_error", new=AsyncMock(side_effect=_record_error)
         ) as rec, patch.object(tq, "record_action", new=AsyncMock()) as rec_audit:
             asyncio.run(
                 tq.mark_retry_or_failed(
@@ -597,8 +763,10 @@ class AsyncTaskErrorTests(unittest.TestCase):
         # 已转写会议保留原状态，但错误记录仍最终落库
         self.assertEqual(meeting.status, MeetingStatus.TRANSCRIBED)
         rec.assert_awaited_once()
+        self.assertEqual(observed_active, [False])
         kwargs = rec.await_args.kwargs
         self.assertEqual(kwargs["source"], "task.minutes")
+        self.assertEqual(kwargs["error_code"], code)
         self.assertIs(kwargs["is_final"], True)
         self.assertEqual(kwargs["user_message"], "大模型服务暂时不可达")
         rec_audit.assert_awaited_once()
@@ -633,9 +801,17 @@ class AsyncTaskErrorTests(unittest.TestCase):
         )
         code = "ERR-20261225-FIN002"
         session = self._fake_session(task, meeting)
+        observed_active = []
+
+        async def _record_error(**kwargs):
+            observed_active.append(session.active)
+            return kwargs.get("error_code")
+
         with patch.object(tq, "AsyncSessionLocal", lambda: session), patch.object(
-            tq, "record_error", new=AsyncMock(return_value=code)
-        ), patch.object(tq, "record_action", new=AsyncMock()):
+            tq, "generate_error_code", return_value=code
+        ), patch.object(
+            tq, "record_error", new=AsyncMock(side_effect=_record_error)
+        ) as rec, patch.object(tq, "record_action", new=AsyncMock()):
             asyncio.run(tq.mark_retry_or_failed(13, 7, "sqlalchemy OperationalError SELECT * FROM x"))
 
         self.assertEqual(task.status, TaskStatus.FAILED)
@@ -644,6 +820,8 @@ class AsyncTaskErrorTests(unittest.TestCase):
         self.assertEqual(meeting.status, MeetingStatus.FAILED)
         self.assertEqual(meeting.error_code, code)
         self.assertEqual(meeting.error_message, "系统数据处理异常")
+        self.assertEqual(observed_active, [False])
+        self.assertEqual(rec.await_args.kwargs["error_code"], code)
 
     def test_mark_retry_cancelled_task_skips_error_log(self):
         from backend.models.task_queue import TaskStatus, TaskType
@@ -807,6 +985,8 @@ class AsyncTaskErrorTests(unittest.TestCase):
 
         code = "ERR-20261225-REC001"
         with patch.object(tq, "AsyncSessionLocal", lambda: BetterSession()), patch.object(
+            tq, "generate_error_code", return_value=code
+        ), patch.object(
             tq, "record_error", new=AsyncMock(return_value=code)
         ) as rec:
             recovered = asyncio.run(tq.recover_running_tasks())
@@ -818,8 +998,82 @@ class AsyncTaskErrorTests(unittest.TestCase):
         self.assertEqual(meeting.error_code, code)
         self.assertEqual(meeting.error_message, task.error_message)
         rec.assert_awaited_once()
+        self.assertEqual(rec.await_args.kwargs["error_code"], code)
         self.assertIs(rec.await_args.kwargs["is_final"], True)
         self.assertEqual(rec.await_args.kwargs["source"], "task.transcribe")
+
+    def test_mark_retry_and_recover_call_record_error_outside_session(self):
+        from backend.models.meeting import MeetingStatus
+        from backend.models.task_queue import TaskStatus, TaskType
+        from backend.services import task_queue_service as tq
+
+        task = SimpleNamespace(
+            id=18,
+            meeting_id=7,
+            type=TaskType.TRANSCRIBE,
+            status=TaskStatus.RUNNING,
+            attempts=3,
+            max_attempts=3,
+            progress=0,
+            progress_text="",
+            error_message=None,
+            error_code=None,
+            locked_by="w",
+            locked_at=None,
+            next_run_at=None,
+        )
+        meeting = SimpleNamespace(
+            id=7, status=MeetingStatus.TRANSCRIBING, error_message=None, error_code=None,
+            transcript_markdown=None,
+        )
+        session = self._fake_session(task, meeting)
+        observed_active = []
+
+        async def _record_error(**kwargs):
+            observed_active.append(session.active)
+            return kwargs.get("error_code")
+
+        with patch.object(tq, "AsyncSessionLocal", lambda: session), patch.object(
+            tq, "generate_error_code", return_value="ERR-20261225-OUT001"
+        ), patch.object(
+            tq, "record_error", new=AsyncMock(side_effect=_record_error)
+        ), patch.object(tq, "record_action", new=AsyncMock()):
+            asyncio.run(tq.mark_retry_or_failed(18, 7, "boom"))
+        self.assertEqual(observed_active, [False])
+
+        recreate = SimpleNamespace(
+            id=19,
+            meeting_id=7,
+            type=TaskType.TRANSCRIBE,
+            status=TaskStatus.RUNNING,
+            attempts=3,
+            max_attempts=3,
+            progress=0,
+            progress_text="",
+            error_message=None,
+            error_code=None,
+            locked_by="w",
+            locked_at=None,
+            next_run_at=None,
+        )
+        meeting2 = SimpleNamespace(
+            id=7, status=MeetingStatus.TRANSCRIBING, error_message=None, error_code=None,
+        )
+        state = {"task": recreate, "meeting": meeting2, "result": _Result([recreate])}
+        session2 = _OuterTrackingSession(state)
+        observed_active2 = []
+
+        async def _record_error2(**kwargs):
+            observed_active2.append(session2.active)
+            return kwargs.get("error_code")
+
+        with patch.object(tq, "AsyncSessionLocal", lambda: session2), patch.object(
+            tq, "generate_error_code", return_value="ERR-20261225-OUT002"
+        ), patch.object(
+            tq, "record_error", new=AsyncMock(side_effect=_record_error2)
+        ):
+            asyncio.run(tq.recover_running_tasks())
+        self.assertEqual(observed_active2, [False])
 
 
 class AdminErrorLogApiTests(unittest.TestCase):
@@ -1014,6 +1268,15 @@ class ModelAndMigrationTests(unittest.TestCase):
         self.assertTrue(table.c.source.index and table.c.category.index)
         self.assertFalse(table.c.is_final.nullable)
         self.assertEqual(table.c.is_final.default.arg, True)
+
+    def test_error_log_exception_message_is_longtext_on_mysql(self):
+        from sqlalchemy.dialects import mysql
+        from sqlalchemy.dialects.mysql import LONGTEXT
+        from backend.models.error_log import ErrorLog
+
+        col_type = ErrorLog.__table__.c.exception_message.type
+        impl = col_type.dialect_impl(mysql.dialect())
+        self.assertIsInstance(impl, LONGTEXT)
 
     def test_meeting_and_task_have_error_code_column(self):
         from backend.models.meeting import Meeting

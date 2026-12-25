@@ -5,7 +5,7 @@
 （ERR-YYYYMMDD-XXXXXX），管理员可凭编号查询完整技术上下文。
 """
 from sqlalchemy import (
-    Column, BigInteger, Integer, String, DateTime, Text, Boolean, JSON,
+    Column, BigInteger, Integer, String, DateTime, Boolean, JSON,
 )
 
 from backend.core.database import Base
@@ -45,7 +45,7 @@ class ErrorLog(Base):
 
     exception_type = Column(String(120), nullable=True, comment="异常类型")
     exception_message = Column(
-        Text, nullable=True, comment="原始技术异常信息（仅管理员可见）"
+        MYSQL_LONGTEXT, nullable=True, comment="原始技术异常信息（仅管理员可见）"
     )
     user_message = Column(
         String(300), nullable=True, comment="面向用户的脱敏人话原因"

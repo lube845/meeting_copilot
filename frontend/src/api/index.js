@@ -77,8 +77,15 @@ request.interceptors.request.use(
 
 request.interceptors.response.use(
   response => response.data,
-  error => {
+  async error => {
     const { response, config } = error
+    // Blob 响应（文件导出）出错时后端返回 JSON，需先从 Blob 解析出错误体
+    if (response?.data instanceof Blob) {
+      try {
+        const text = await response.data.text()
+        response.data = JSON.parse(text)
+      } catch {}
+    }
     const message = resolveErrorMessage(response)
     const errorCode = response?.data?.error_code
       || response?.headers?.['x-error-code']
@@ -97,9 +104,8 @@ request.interceptors.response.use(
         error._mcToastShown = true
         if (!isRedirecting401) {
           isRedirecting401 = true
-          if (!silent) {
-            ElMessage.error(message || '登录已过期')
-          }
+          // 首个 401 即使是 silent 后台请求，也提示一次过期后再跳转登录页
+          ElMessage.error('登录已过期，请重新登录')
           setTimeout(() => {
             window.location.href = '/login'
           }, 500)

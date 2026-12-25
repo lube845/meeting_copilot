@@ -198,7 +198,7 @@ class HealthReportTests(unittest.TestCase):
             async def __aexit__(self, *args):
                 return False
 
-            async def get(self, url):
+            async def get(self, url, headers=None):
                 raise httpx.ConnectError("connection refused")
 
         with patch.object(
@@ -236,7 +236,7 @@ class HealthReportTests(unittest.TestCase):
             async def __aexit__(self, *args):
                 return False
 
-            async def get(self, url):
+            async def get(self, url, headers=None):
                 return SimpleNamespace(status_code=503)
 
         with patch.object(
@@ -255,6 +255,72 @@ class HealthReportTests(unittest.TestCase):
 
         self.assertEqual(report["asr"]["status"], "error")
         self.assertEqual(report["asr"]["detail"], "ASR 健康检查返回 HTTP 503")
+
+    def test_asr_health_probe_sends_bearer_token_when_configured(self):
+        from backend.services import health_service
+        from backend.services.config_service import config_service
+
+        captured = {}
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, headers=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                return SimpleNamespace(status_code=200)
+
+        with patch.object(
+            config_service, "get_asr_config",
+            new=AsyncMock(return_value={
+                "api_url": "http://192.0.2.10:6028", "api_key": "asr-secret",
+            }),
+        ), patch.object(
+            health_service, "assert_safe_http_url_async", new=AsyncMock(return_value=None)
+        ), patch.object(health_service.httpx, "AsyncClient", _FakeClient):
+            report = asyncio.run(health_service._check_asr())
+
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(captured["url"], "http://192.0.2.10:6028/health")
+        self.assertEqual(captured["headers"], {"Authorization": "Bearer asr-secret"})
+
+    def test_asr_health_probe_omits_authorization_when_key_empty(self):
+        from backend.services import health_service
+        from backend.services.config_service import config_service
+
+        captured = {}
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, headers=None):
+                captured["headers"] = headers
+                return SimpleNamespace(status_code=200)
+
+        with patch.object(
+            config_service, "get_asr_config",
+            new=AsyncMock(return_value={"api_url": "http://192.0.2.10:6028", "api_key": ""}),
+        ), patch.object(
+            health_service, "assert_safe_http_url_async", new=AsyncMock(return_value=None)
+        ), patch.object(health_service.httpx, "AsyncClient", _FakeClient):
+            report = asyncio.run(health_service._check_asr())
+
+        self.assertEqual(report["status"], "ok")
+        self.assertIsNone(captured["headers"])
 
     def test_unconfigured_asr_and_llm_do_not_degrade(self):
         from backend.services import health_service
@@ -918,6 +984,228 @@ class ActiveLockModelAndMigrationTests(unittest.TestCase):
         self.assertTrue(hasattr(database, "_upgrade_task_active_lock_key"))
         source = inspect.getsource(database.init_db)
         self.assertIn("_upgrade_task_active_lock_key", source)
+
+    @staticmethod
+    def _run_active_lock_migration(statistics_rows):
+        from backend.core import database
+
+        executed = []
+
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def all(self):
+                return self.rows
+
+        class Conn:
+            async def execute(self, stmt, params=None):
+                sql = str(stmt)
+                executed.append(sql)
+                if "information_schema.COLUMNS" in sql:
+                    return Result([("active_lock_key",)])
+                if "information_schema.STATISTICS" in sql:
+                    return Result(statistics_rows)
+                return Result([])
+
+        class Txn:
+            async def __aenter__(self):
+                return Conn()
+
+            async def __aexit__(self, *args):
+                return False
+
+        class Engine:
+            def begin(self):
+                return Txn()
+
+        with patch.object(database, "engine", Engine()):
+            asyncio.run(database._upgrade_task_active_lock_key())
+        return executed
+
+    def test_active_lock_migration_skips_duplicate_unique_index_any_name(self):
+        for existing_index_name in ("active_lock_key", "uq_task_queues_active_lock"):
+            executed = self._run_active_lock_migration([(existing_index_name,)])
+            unique_alters = [
+                sql for sql in executed
+                if "ADD UNIQUE INDEX" in sql
+            ]
+            self.assertEqual(unique_alters, [], existing_index_name)
+            stat_sqls = [sql for sql in executed if "information_schema.STATISTICS" in sql]
+            self.assertTrue(stat_sqls)
+            self.assertIn("COLUMN_NAME", stat_sqls[0])
+            self.assertIn("NON_UNIQUE = 0", stat_sqls[0])
+
+    def test_active_lock_migration_adds_unique_index_when_absent(self):
+        executed = self._run_active_lock_migration([])
+        unique_alters = [sql for sql in executed if "ADD UNIQUE INDEX" in sql]
+        self.assertEqual(len(unique_alters), 1)
+        self.assertIn("uq_task_queues_active_lock", unique_alters[0])
+
+
+class UploadFileCleanupTests(unittest.TestCase):
+    @staticmethod
+    def _meeting():
+        from backend.models.meeting import MeetingStatus
+
+        return SimpleNamespace(
+            id=7,
+            file_name="meeting.mp3",
+            status=MeetingStatus.UPLOADING,
+            oss_object_key=None,
+            oss_bucket=None,
+            file_size=0,
+            file_md5=None,
+            owner_loginid="u1",
+            error_message=None,
+            error_code=None,
+        )
+
+    class _UploadDb:
+        def __init__(self, commit_exc=None):
+            self.commit_exc = commit_exc
+            self.commits = 0
+            self.rolled_back = 0
+            self.statements = []
+
+        async def execute(self, stmt):
+            self.statements.append(stmt)
+            return _Result([])
+
+        async def commit(self):
+            self.commits += 1
+            if self.commit_exc is not None:
+                raise self.commit_exc
+
+        async def rollback(self):
+            self.rolled_back += 1
+
+        async def get(self, model, ident, **kwargs):
+            return None
+
+    def _run_upload(self, db, enqueue_exc=None, delete_exc=None):
+        import io
+        from backend.api import meeting
+
+        upload = SimpleNamespace(
+            file=io.BytesIO(b"fake-audio-bytes"),
+            filename="meeting.mp3",
+            content_type="audio/mpeg",
+        )
+        delete_mock = AsyncMock(side_effect=delete_exc)
+        upload_mock = AsyncMock()
+        oss = SimpleNamespace(
+            bucket="test-bucket",
+            generate_object_key=lambda fn: "meetings/obj-key.mp3",
+            upload_stream=upload_mock,
+            delete_file=delete_mock,
+        )
+        enqueue_mock = AsyncMock(
+            side_effect=enqueue_exc
+            if enqueue_exc is not None
+            else (lambda *a, **k: SimpleNamespace(id=1))
+        )
+        tq = SimpleNamespace(enqueue=enqueue_mock)
+        m = self._meeting()
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(
+            meeting, "record_action", new=AsyncMock()
+        ), patch.object(
+            meeting, "oss_service", oss
+        ), patch.object(
+            meeting, "task_queue_service", tq
+        ):
+            try:
+                asyncio.run(
+                    meeting.upload_file(
+                        meeting_id=7,
+                        upload_file=upload,
+                        request=None,
+                        db=db,
+                        user_info={"loginid": "u1"},
+                    )
+                )
+                raised = None
+            except Exception as exc:  # noqa: BLE001
+                raised = exc
+        return raised, upload_mock, delete_mock, enqueue_mock, m
+
+    def test_upload_enqueue_duplicate_returns_409_and_cleans_object(self):
+        from fastapi import HTTPException
+        from backend.models.task_queue import TaskType
+        from backend.services.task_queue_service import DuplicateActiveTaskError
+
+        db = self._UploadDb()
+        raised, upload_mock, delete_mock, _, _ = self._run_upload(
+            db, enqueue_exc=DuplicateActiveTaskError(TaskType.TRANSCRIBE)
+        )
+        self.assertIsInstance(raised, HTTPException)
+        self.assertEqual(raised.status_code, 409)
+        upload_mock.assert_awaited_once()
+        delete_mock.assert_awaited_once_with("meetings/obj-key.mp3")
+        self.assertGreaterEqual(db.rolled_back, 1)
+
+    def test_upload_commit_integrity_error_returns_409_and_cleans_object(self):
+        from fastapi import HTTPException
+        from sqlalchemy.exc import IntegrityError
+
+        err = IntegrityError(
+            "INSERT INTO task_queues",
+            {},
+            Exception("Duplicate entry '7:transcribe' for key 'uq_task_queues_active_lock'"),
+        )
+        db = self._UploadDb(commit_exc=err)
+        raised, _, delete_mock, _, _ = self._run_upload(db)
+        self.assertIsInstance(raised, HTTPException)
+        self.assertEqual(raised.status_code, 409)
+        delete_mock.assert_awaited_once_with("meetings/obj-key.mp3")
+        self.assertGreaterEqual(db.rolled_back, 1)
+
+    def test_upload_commit_deadlock_returns_409_and_cleans_object(self):
+        from fastapi import HTTPException
+        from sqlalchemy.exc import OperationalError
+
+        deadlock = OperationalError(
+            "UPDATE meetings SET status=%s",
+            {},
+            Exception(
+                1213,
+                "Deadlock found when trying to get lock; try restarting transaction",
+            ),
+        )
+        db = self._UploadDb(commit_exc=deadlock)
+        raised, _, delete_mock, _, _ = self._run_upload(db)
+        self.assertIsInstance(raised, HTTPException)
+        self.assertEqual(raised.status_code, 409)
+        delete_mock.assert_awaited_once_with("meetings/obj-key.mp3")
+        self.assertGreaterEqual(db.rolled_back, 1)
+
+    def test_upload_unexpected_commit_failure_returns_500_and_cleans_object(self):
+        from fastapi import HTTPException
+
+        db = self._UploadDb(commit_exc=RuntimeError("db exploded"))
+        raised, _, delete_mock, _, _ = self._run_upload(db)
+        self.assertIsInstance(raised, HTTPException)
+        self.assertEqual(raised.status_code, 500)
+        delete_mock.assert_awaited_once_with("meetings/obj-key.mp3")
+
+    def test_upload_cleanup_failure_is_tolerated(self):
+        from fastapi import HTTPException
+        from sqlalchemy.exc import IntegrityError
+
+        err = IntegrityError(
+            "INSERT INTO task_queues",
+            {},
+            Exception("Duplicate entry '7:transcribe' for key 'uq_task_queues_active_lock'"),
+        )
+        db = self._UploadDb(commit_exc=err)
+        raised, _, delete_mock, _, _ = self._run_upload(
+            db, delete_exc=RuntimeError("minio cleanup failed")
+        )
+        delete_mock.assert_awaited_once_with("meetings/obj-key.mp3")
+        self.assertIsInstance(raised, HTTPException)
+        self.assertEqual(raised.status_code, 409)
 
 
 class SettingsClearUrlTests(unittest.TestCase):

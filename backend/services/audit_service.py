@@ -30,6 +30,7 @@ _SENSITIVE_KEY_PARTS = (
     "apikey",
     "api-key",
     "token",
+    "ticket",
     "secret",
     "authorization",
     "cookie",

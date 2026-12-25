@@ -128,6 +128,7 @@ async def _check_asr() -> dict:
     try:
         cfg = await config_service.get_asr_config()
         api_url = ((cfg or {}).get("api_url") or "").strip()
+        api_key = ((cfg or {}).get("api_key") or "").strip()
     except Exception as e:
         logger.warning(f"health asr 读取配置失败: {e}")
         return {
@@ -155,9 +156,10 @@ async def _check_asr() -> dict:
         }
 
     health_url = f"{api_url.rstrip('/')}/health"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
     try:
         async with httpx.AsyncClient(timeout=HEALTH_TIMEOUT) as client:
-            resp = await client.get(health_url)
+            resp = await client.get(health_url, headers=headers)
         if 200 <= resp.status_code < 300:
             return {
                 "status": "ok",

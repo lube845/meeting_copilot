@@ -285,15 +285,14 @@ async def _upgrade_task_active_lock_key():
                 "AND `active_lock_key` IS NULL"
             ))
 
-            indexes = {
-                r[0] for r in (
-                    await conn.execute(text(
-                        "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
-                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_queues'"
-                    ))
-                ).all()
-            }
-            if "uq_task_queues_active_lock" not in indexes:
+            # 只要 active_lock_key 上已有任意唯一索引（新库可能叫 active_lock_key，
+            # 老库叫 uq_task_queues_active_lock），就不重复创建第二个等价唯一索引
+            existing_unique = (await conn.execute(text(
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_queues' "
+                "AND COLUMN_NAME = 'active_lock_key' AND NON_UNIQUE = 0"
+            ))).all()
+            if not existing_unique:
                 await conn.execute(text(
                     "ALTER TABLE `task_queues` ADD UNIQUE INDEX "
                     "`uq_task_queues_active_lock` (`active_lock_key`)"

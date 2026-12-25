@@ -168,7 +168,31 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Error-Code", "Content-Disposition"],
 )
+
+
+_CORS_EXPOSE_HEADERS = "X-Error-Code, Content-Disposition"
+
+
+def _cors_headers_for(request) -> dict:
+    """按 CORS_ORIGINS 规则为 500 响应补回 CORS 头
+
+    Starlette 的 ServerErrorMiddleware 位于 CORSMiddleware 外层，未捕获异常
+    走 global_exception_handler 时不会经过 CORSMiddleware，因此需手动补齐。
+    """
+    headers = getattr(request, "headers", None)
+    origin = headers.get("origin") if headers else None
+    if not origin:
+        return {}
+    allowed = settings.cors_origins_list
+    if "*" in allowed or origin in allowed:
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
+        }
+    return {}
 
 
 @app.middleware("http")
@@ -255,7 +279,7 @@ async def global_exception_handler(request, exc):
             "message": "服务器内部错误",
             "error_code": code,
         },
-        headers={"X-Error-Code": code},
+        headers={"X-Error-Code": code, **_cors_headers_for(request)},
     )
 
 

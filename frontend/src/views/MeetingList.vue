@@ -283,6 +283,7 @@ function statusLabel(s) {
     transcribing: '转写中',
     transcribed: '已转写',
     transcribe_failed: '转写失败',
+    failed: '处理失败',
     ready: '已完成',
   }
   return m[s] || s || '未知'

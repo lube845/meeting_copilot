@@ -4,7 +4,6 @@
 import urllib.parse
 from pydantic_settings import BaseSettings
 from pydantic import model_validator
-from typing import Optional
 
 
 class Settings(BaseSettings):
@@ -27,11 +26,6 @@ class Settings(BaseSettings):
     def DATABASE_URL(self) -> str:
         encoded_password = urllib.parse.quote_plus(self.DB_PASSWORD)
         return f"mysql+aiomysql://{self.DB_USER}:{encoded_password}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
-
-    @property
-    def SYNC_DATABASE_URL(self) -> str:
-        encoded_password = urllib.parse.quote_plus(self.DB_PASSWORD)
-        return f"mysql+pymysql://{self.DB_USER}:{encoded_password}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
 
     # OSS配置
     OSS_ENDPOINT: str = ""

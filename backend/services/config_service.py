@@ -113,16 +113,6 @@ class ConfigService:
     """配置服务，从数据库读取配置，如果数据库没有则使用环境变量默认值"""
 
     @staticmethod
-    async def get_setting(key: str) -> Optional[str]:
-        """获取单个配置"""
-        async with AsyncSessionLocal() as session:
-            result = await session.execute(
-                select(SystemSettings).where(SystemSettings.key == key)
-            )
-            setting = result.scalar_one_or_none()
-            return setting.value if setting else None
-
-    @staticmethod
     async def upsert_setting(
         key: str,
         value: Optional[str],
@@ -253,14 +243,5 @@ class ConfigService:
                 delete(SystemSettings).where(SystemSettings.key.in_(keys))
             )
             await session.commit()
-
-    @staticmethod
-    async def get_all_prompts() -> dict:
-        """获取所有Prompt配置"""
-        return {
-            prompt_key: await ConfigService.get_prompt(prompt_key)
-            for prompt_key in DEFAULT_PROMPTS
-        }
-
 
 config_service = ConfigService()

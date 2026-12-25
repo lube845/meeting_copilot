@@ -15,7 +15,6 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
 from fastapi.responses import StreamingResponse, Response
 from sqlalchemy import delete, select, func, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from backend.core import auth_token
 from backend.core.config import settings
@@ -34,7 +33,6 @@ from backend.models.meeting import (
     MeetingMinutesHistory,
     MeetingShare,
     MeetingStatus,
-    TranscriptSegment,
 )
 from backend.models.task_queue import TaskQueue, TaskStatus, TaskType
 from backend.models.user import User
@@ -48,9 +46,7 @@ from backend.schemas.meeting import (
     MeetingMinutesUpdateRequest,
     MeetingResponse,
     MeetingShareRequest,
-    MeetingTranscriptResponse,
     MeetingTranscriptUpdateRequest,
-    TranscriptSegmentItem,
 )
 from backend.services import task_queue_service
 from backend.services.audit_service import record_action
@@ -59,7 +55,6 @@ from backend.services.meeting_service import (
     snapshot_meeting_minutes,
 )
 from backend.services.oss_service import oss_service
-from backend.services.template_service import load_templates, get_template_keys
 from backend.api.auth import get_current_user
 
 router = APIRouter(prefix="/meetings", tags=["meetings"], dependencies=[Depends(get_current_user)])
@@ -222,22 +217,6 @@ def _meeting_to_response(m: Meeting) -> MeetingResponse:
         is_shared=bool(getattr(m, "_is_shared", False)),
         can_edit=bool(getattr(m, "_can_edit", True)),
     )
-
-
-def _speaker_map(speaker_names: list, speaker_titles: list, cnt: int) -> str:
-    """构建说话人映射字符串（用于模型参考：说话人N -> 真实身份）"""
-    lines = []
-    for i in range(cnt):
-        name = (speaker_names[i] if i < len(speaker_names) else "") or ""
-        title = (speaker_titles[i] if i < len(speaker_titles) else "") or ""
-        name = name.strip()
-        title = title.strip()
-        if name or title:
-            full = name if not title else f"{name}({title})"
-            lines.append(f"说话人{i} -> {full}")
-        else:
-            lines.append(f"说话人{i} -> 说话人{i}")
-    return "\n".join(lines)
 
 
 def _format_participants(speaker_names: list, speaker_titles: list) -> str:

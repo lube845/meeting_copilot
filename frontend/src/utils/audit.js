@@ -54,10 +54,3 @@ export function audit(action, target_type, target_id, detail) {
     // 静默吞掉所有异常
   }
 }
-
-/**
- * 清空去重缓存（仅测试用）
- */
-export function _clearAuditDedup() {
-  recent.clear()
-}

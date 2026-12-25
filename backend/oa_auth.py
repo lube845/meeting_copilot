@@ -11,28 +11,12 @@ OA 免登录/代填认证模块（移植自 VoxAudit，去掉 k 账号分流）
 - 全部用 httpx.AsyncClient 异步调用，不阻塞事件循环。
 - OA 未配置（OA_BASE_URL 为空）时，调用方应跳过 OA 路径走本地登录。
 """
-import asyncio
 from typing import Optional, Tuple
 
 import httpx
 from loguru import logger
 
 from backend.core.config import settings
-
-
-# ——— OA 响应里我们关心的字段（中文 key → 内部用途）——
-# VoxAudit 用的是 OA 返回的原始中文字段名，这里保持一致，便于对账。
-_FIELD_MAP = {
-    "workcode": "工号",
-    "lastname": "姓名",
-    "departmentname": "部门",
-    "loginid": "loginid",
-    "subcompanyname": "分部",
-    "jobtitle": "岗位",
-    "email": "邮箱",
-    "mobile": "手机",
-    "status": "状态",
-}
 
 
 async def get_user_info_from_oa(loginid: str) -> Optional[dict]:

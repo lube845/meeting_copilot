@@ -92,11 +92,6 @@ def load_templates() -> dict:
         return dict(DEFAULT_TEMPLATES)
 
 
-def get_template_keys() -> list[str]:
-    """获取所有模板名称（用于前端 selectbox 选项）"""
-    return list(load_templates().keys())
-
-
 def save_templates(templates: dict) -> bool:
     """把模板字典原子写回配置文件（同目录临时文件 + os.replace）"""
     with _TEMPLATES_LOCK:

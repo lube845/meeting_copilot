@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.services.config_service import config_service, DEFAULT_PROMPTS
 from backend.services.template_service import (
     load_templates,
-    get_template_keys,
     upsert_template,
     delete_template,
 )

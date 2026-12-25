@@ -81,20 +81,6 @@ class AsrService:
             "speaker_cnt": data.get("speaker_cnt", 0),
         }
 
-    async def transcribe_bytes(self, filename: str, content: bytes) -> dict:
-        """上传音频字节到 ASR 服务，返回 (markdown, segments, speaker_cnt)
-
-        Raises:
-            RuntimeError: ASR 服务未配置或调用失败
-        """
-        api_url, api_key = await self._resolve_config()
-        if not api_url:
-            raise RuntimeError("ASR_API_URL 未配置；请检查 .env 或 /settings/asr")
-
-        content_type = self._guess_content_type(filename)
-        files = {"upload_file": (filename or "audio.wav", content, content_type)}
-        return await self._request_transcribe(api_url, api_key, files)
-
     async def transcribe_file(self, filename: str, file_path: str) -> dict:
         """以文件句柄流式上传音频到 ASR 服务，避免把大文件整块读进内存
 

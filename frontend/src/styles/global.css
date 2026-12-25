@@ -172,13 +172,6 @@ body {
 
 /* ---- 通用工具类 ---- */
 
-.mc-page-title {
-  font-family: var(--mc-font-display);
-  font-weight: 700;
-  color: var(--mc-ink);
-  letter-spacing: 0.01em;
-}
-
 .mc-nums {
   font-variant-numeric: tabular-nums;
 }

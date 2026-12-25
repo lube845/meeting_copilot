@@ -13,7 +13,6 @@ import time
 from typing import Any
 from fastapi import Request
 from loguru import logger
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.database import AsyncSessionLocal
 from backend.models.audit_log import AuditLog

@@ -177,8 +177,6 @@ class AudioStreamEndpointTests(unittest.TestCase):
                 return SimpleNamespace(id=ident, oss_object_key="meetings/audio.mp3")
 
             async def execute(self, stmt):
-                from backend.models.user import User
-
                 if "users" in str(stmt):
                     return FakeResult(
                         SimpleNamespace(loginid="u1", is_active=active)

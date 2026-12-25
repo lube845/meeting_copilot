@@ -99,11 +99,6 @@ class MeetingMinutesRequest(BaseModel):
     template_key: str = Field(..., description="模板 key")
 
 
-class MeetingMinutesResponse(BaseModel):
-    meeting_id: int
-    meeting_minutes: str
-
-
 # ---------- Transcript / Minutes 在线编辑 ----------
 
 class MeetingTranscriptUpdateRequest(BaseModel):
@@ -192,10 +187,3 @@ class PromptUpdateRequest(BaseModel):
     """更新一套系统 Prompt"""
     system_prompt: Optional[str] = None
     user_prompt: Optional[str] = None
-
-
-# ---------- 通用 ----------
-
-class GenericResponse(BaseModel):
-    success: bool = True
-    message: Optional[str] = None

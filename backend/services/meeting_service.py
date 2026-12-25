@@ -15,7 +15,7 @@ from sqlalchemy import delete, func, select
 from backend.core.config import settings
 from backend.models.meeting import MeetingMinutesHistory
 from backend.services.llm_service import llm_service
-from backend.services.config_service import config_service, DEFAULT_PROMPTS
+from backend.services.config_service import config_service
 
 
 # 支持的占位符 → 与前端 fields 默认值一致

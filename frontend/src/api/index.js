@@ -62,7 +62,6 @@ export default {
   auth: {
     login: (data) => request.post('/auth/login', data),
     logout: () => request.post('/auth/logout', null, { silent: true }),
-    me: () => request.get('/auth/me'),
   },
 
   meeting: {
@@ -85,7 +84,6 @@ export default {
     retranscribe: (id) => request.post(`/meetings/${id}/retranscribe`),
     getTask: (id, config = {}) => request.get(`/meetings/${id}/task`, config),
     play: (id) => request.get(`/meetings/${id}/play`),
-    getPlayUrl: (id) => request.get(`/meetings/${id}/play`),
     updateTranscript: (id, transcript_markdown) => request.put(`/meetings/${id}/transcript`, { transcript_markdown }),
     updateMinutes: (id, meeting_minutes) => request.put(`/meetings/${id}/minutes`, { meeting_minutes }),
     cancelTask: (id) => request.post(`/meetings/${id}/task/cancel`),
@@ -122,10 +120,6 @@ export default {
 
   transcript: {
     get: (id, config = {}) => request.get(`/meetings/${id}/transcript`, config)
-  },
-
-  asr: {
-    health: () => request.get('/asr/health')
   },
 
   settings: {

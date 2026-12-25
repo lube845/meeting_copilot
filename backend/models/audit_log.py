@@ -10,7 +10,7 @@
 - 5 分钟内同 actor + target + action 去重（避免误点击刷屏）
 - detail 不存原文，敏感字段脱敏（密码/api_key 不进 detail）
 """
-from sqlalchemy import Column, BigInteger, String, DateTime, JSON, Text
+from sqlalchemy import Column, BigInteger, String, DateTime, JSON
 
 from backend.core.database import Base
 from backend.core.datetime_utils import get_current_time

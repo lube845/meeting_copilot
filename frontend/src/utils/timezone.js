@@ -29,31 +29,13 @@ export function formatDate(date, formatStr = 'YYYY-MM-DD HH:mm:ss') {
   return zoned ? zoned.format(formatStr) : '-'
 }
 
-export function formatDateOnly(date) {
-  const zoned = toZoned(date)
-  return zoned ? zoned.format('YYYY-MM-DD') : '-'
-}
-
 export function now() {
   return dayjs().tz(getTimezone())
 }
 
-export function startOfDay(date) {
-  const zoned = toZoned(date)
-  return zoned ? zoned.startOf('day') : null
-}
-
-export function endOfDay(date) {
-  const zoned = toZoned(date)
-  return zoned ? zoned.endOf('day') : null
-}
-
 export default {
   formatDate,
-  formatDateOnly,
   now,
-  startOfDay,
-  endOfDay,
   dayjs,
   getTimezone
 }

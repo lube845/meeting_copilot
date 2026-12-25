@@ -133,6 +133,29 @@
           </div>
         </template>
       </el-alert>
+
+      <!-- 纪要任务失败持久提示 + 快捷重试 -->
+      <el-alert
+        v-if="task && task.type === 'minutes' && task.status === 'failed' && task.error_message !== '用户已取消' && meeting.status !== 'failed' && meeting.status !== 'transcribe_failed'"
+        :title="`会议纪要生成失败：${task.error_message || '请稍后重试'}`"
+        type="error"
+        show-icon
+        :closable="false"
+        class="error-alert"
+      >
+        <template #default>
+          <div v-if="canEdit" style="margin-top: 8px;">
+            <el-button
+              size="small"
+              type="primary"
+              :disabled="!canGenerate || hasActiveTask"
+              @click="handleGenerate"
+            >
+              重新生成纪要
+            </el-button>
+          </div>
+        </template>
+      </el-alert>
     </el-card>
 
     <div class="detail-body" v-if="meeting">
@@ -443,7 +466,7 @@
               <el-button
                 type="primary"
                 :loading="generating"
-                :disabled="!canGenerate"
+                :disabled="!canGenerate || hasActiveTask"
                 @click="handleGenerate"
                 style="width: 100%;"
               >
@@ -750,6 +773,7 @@ function statusLabel(s) {
     transcribing: '转写中',
     transcribed: '已转写',
     transcribe_failed: '转写失败',
+    failed: '处理失败',
     ready: '已完成',
   }
   return m[s] || s || '未知'
@@ -1710,6 +1734,7 @@ async function handleGenerate() {
       speaker_titles,
       template_key: form.template_key,
     })
+    task.value = { type: 'minutes', status: 'pending', progress: 0, progress_text: '等待执行', attempts: 0 }
     ElMessage.info('已入队，开始生成会议纪要...')
     activeTab.value = 'minutes'
     startTaskPolling()
@@ -1732,6 +1757,8 @@ async function handleRetryTranscribe() {
       return
     }
     await api.meeting.retranscribe(meetingId.value)
+    task.value = { type: 'transcribe', status: 'pending', progress: 0, progress_text: '等待执行', attempts: 0 }
+    meeting.value = { ...meeting.value, status: 'uploaded', error_message: null }
     ElMessage.success('已重新提交转写')
     activeTab.value = 'transcript'
     startTaskPolling('transcribe')

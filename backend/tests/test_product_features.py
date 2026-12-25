@@ -160,14 +160,30 @@ class RangeParsingTests(unittest.TestCase):
 
 class AudioStreamEndpointTests(unittest.TestCase):
     @staticmethod
-    def _make_app():
+    def _make_app(active=True):
         from fastapi import FastAPI
         from backend.api import meeting
         from backend.core.database import get_db
 
+        class FakeResult:
+            def __init__(self, user):
+                self.user = user
+
+            def scalar_one_or_none(self):
+                return self.user
+
         class FakeDb:
             async def get(self, model, ident):
                 return SimpleNamespace(id=ident, oss_object_key="meetings/audio.mp3")
+
+            async def execute(self, stmt):
+                from backend.models.user import User
+
+                if "users" in str(stmt):
+                    return FakeResult(
+                        SimpleNamespace(loginid="u1", is_active=active)
+                    )
+                return FakeResult(None)
 
         app = FastAPI()
         app.include_router(meeting.audio_router, prefix="/api/v1")
@@ -288,6 +304,15 @@ class AudioStreamEndpointTests(unittest.TestCase):
         ticket8 = meeting._issue_audio_ticket(8, "u1", ttl=3600)
         r = client.get(f"/api/v1/meetings/7/audio?ticket={ticket8}")
         self.assertIn(r.status_code, (401, 403))
+
+    def test_disabled_user_ticket_rejected(self):
+        from fastapi.testclient import TestClient
+        from backend.api import meeting
+
+        ticket = meeting._issue_audio_ticket(7, "u1", ttl=3600)
+        client = TestClient(self._make_app(active=False))
+        r = client.get(f"/api/v1/meetings/7/audio?ticket={ticket}")
+        self.assertEqual(r.status_code, 401)
 
 
 class OssRangeMethodsTests(unittest.TestCase):
@@ -687,6 +712,9 @@ class _FakeResult:
     def scalars(self):
         return self
 
+    def scalar_one_or_none(self):
+        return self.rows[0] if self.rows else None
+
 
 class _RecordingDb:
     """按调用顺序返回结果并记录 SQL 语句的 Fake Session"""
@@ -925,7 +953,7 @@ class DeleteAudioTests(unittest.TestCase):
             meeting_minutes="# 会议纪要",
             segments=[{"speaker": "speaker_0", "text": "hi"}],
         )
-        db = _RecordingDb([])
+        db = _RecordingDb([_FakeResult([])])
         with patch.object(
             meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
         ), patch.object(
@@ -954,7 +982,7 @@ class DeleteAudioTests(unittest.TestCase):
         from backend.api import meeting
 
         m = _fake_meeting(file_size=2048, transcript_markdown="tr", meeting_minutes="min")
-        db = _RecordingDb([])
+        db = _RecordingDb([_FakeResult([])])
         with patch.object(
             meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
         ), patch.object(
@@ -982,7 +1010,8 @@ class StorageCleanupTests(unittest.TestCase):
         with patch.object(settings_api.shutil, "disk_usage", return_value=usage) as disk:
             res = asyncio.run(settings_api.get_storage_stats(db=db))
 
-        disk.assert_called_once_with("/workspace")
+        expected_path = "/workspace" if os.path.isdir("/workspace") else os.getcwd()
+        disk.assert_called_once_with(expected_path)
         self.assertEqual(res["audio_file_count"], 3)
         self.assertEqual(res["total_audio_bytes"], 987654321)
         self.assertEqual(res["disk_total_bytes"], 1000)
@@ -1058,6 +1087,495 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertEqual(db.committed, 1)
         rec.assert_awaited_once()
         self.assertEqual(rec.await_args.kwargs["action"], "storage.cleanup_audio")
+
+
+class AuthScopeAndActiveUserTests(unittest.TestCase):
+    @staticmethod
+    def _db_with_user(user):
+        class Result:
+            def scalar_one_or_none(self):
+                return user
+
+        class Db:
+            async def execute(self, stmt):
+                return Result()
+
+        return Db()
+
+    def test_audio_ticket_rejected_as_session_token(self):
+        from fastapi import HTTPException
+        from backend.api import auth, meeting
+
+        ticket = meeting._issue_audio_ticket(7, "u1", ttl=3600)
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(
+                auth.get_current_user(x_user_info=ticket, db=self._db_with_user(_fake_user()))
+            )
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_session_token_has_scope_and_accepts_live_user(self):
+        from backend.api import auth
+        from backend.core.auth_token import verify
+
+        user = _fake_user(loginid="u1", is_admin=True, is_active=True)
+        token = auth._issue_token(user)
+        payload = verify(token)
+        self.assertEqual(payload.get("scope"), "session")
+
+        current = asyncio.run(
+            auth.get_current_user(x_user_info=token, db=self._db_with_user(user))
+        )
+        self.assertEqual(current["loginid"], "u1")
+        self.assertTrue(current["is_admin"])
+
+    def test_disabled_user_session_rejected_immediately(self):
+        from fastapi import HTTPException
+        from backend.api import auth
+
+        token = auth._issue_token(_fake_user(loginid="u1", is_admin=False, is_active=True))
+        disabled = _fake_user(loginid="u1", is_admin=False, is_active=False)
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(
+                auth.get_current_user(
+                    x_user_info=token, db=self._db_with_user(disabled)
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_missing_user_session_rejected(self):
+        from fastapi import HTTPException
+        from backend.api import auth
+
+        token = auth._issue_token(_fake_user(loginid="ghost", is_admin=False, is_active=True))
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(
+                auth.get_current_user(x_user_info=token, db=self._db_with_user(None))
+            )
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_demoted_admin_reflected_from_db(self):
+        from backend.api import auth
+
+        token = auth._issue_token(_fake_user(loginid="u1", is_admin=True, is_active=True))
+        demoted = _fake_user(loginid="u1", is_admin=False, is_active=True)
+        current = asyncio.run(
+            auth.get_current_user(x_user_info=token, db=self._db_with_user(demoted))
+        )
+        self.assertFalse(current["is_admin"])
+
+    def test_audit_actor_rejects_audio_scope(self):
+        from starlette.requests import Request
+        from backend.api import meeting
+        from backend.middleware.audit_middleware import _try_get_actor
+
+        ticket = meeting._issue_audio_ticket(7, "u1", ttl=3600)
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/meetings/7/minutes",
+                "headers": [(b"x-user-info", ticket.encode())],
+                "query_string": b"",
+                "server": ("testserver", 80),
+                "scheme": "http",
+            }
+        )
+        self.assertIsNone(asyncio.run(_try_get_actor(request)))
+
+
+class DeleteAudioGuardTests(unittest.TestCase):
+    def test_delete_audio_rejected_while_transcribing(self):
+        from fastapi import HTTPException
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _fake_meeting(status=MeetingStatus.TRANSCRIBING)
+        db = _RecordingDb([])
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(
+            meeting.oss_service, "delete_file", new=AsyncMock()
+        ) as delete_file, patch.object(meeting, "record_action", new=AsyncMock()):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(
+                    meeting.delete_meeting_audio(
+                        meeting_id=7, request=None, db=db, user_info={"loginid": "u1"}
+                    )
+                )
+        self.assertEqual(ctx.exception.status_code, 409)
+        delete_file.assert_not_awaited()
+        self.assertEqual(m.oss_object_key, "meetings/audio.mp3")
+        self.assertEqual(db.committed, 0)
+
+    def test_delete_audio_rejected_with_active_transcribe_task(self):
+        from fastapi import HTTPException
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _fake_meeting(status=MeetingStatus.READY)
+        db = _RecordingDb([_FakeResult([SimpleNamespace(id=11)])])
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(
+            meeting.oss_service, "delete_file", new=AsyncMock()
+        ) as delete_file, patch.object(meeting, "record_action", new=AsyncMock()):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(
+                    meeting.delete_meeting_audio(
+                        meeting_id=7, request=None, db=db, user_info={"loginid": "u1"}
+                    )
+                )
+        self.assertEqual(ctx.exception.status_code, 409)
+        delete_file.assert_not_awaited()
+        self.assertEqual(m.oss_object_key, "meetings/audio.mp3")
+        self.assertEqual(db.committed, 0)
+        self.assertIn("task_queues", str(db.statements[0]))
+
+    def test_delete_audio_commits_db_before_deleting_object(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        events = []
+
+        class TrackingDb(_RecordingDb):
+            async def commit(self):
+                events.append("commit")
+                await super().commit()
+
+        async def fake_delete(key):
+            events.append(f"delete:{key}")
+            return True
+
+        m = _fake_meeting(status=MeetingStatus.READY, file_size=100)
+        db = TrackingDb([_FakeResult([])])
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(
+            meeting.oss_service, "delete_file", new=AsyncMock(side_effect=fake_delete)
+        ), patch.object(meeting, "record_action", new=AsyncMock()):
+            asyncio.run(
+                meeting.delete_meeting_audio(
+                    meeting_id=7, request=None, db=db, user_info={"loginid": "u1"}
+                )
+            )
+        self.assertEqual(events, ["commit", "delete:meetings/audio.mp3"])
+        self.assertIsNone(m.oss_object_key)
+        self.assertEqual(m.file_size, 0)
+
+
+class StorageCleanupOrderTests(unittest.TestCase):
+    def test_cleanup_commits_before_deleting_objects(self):
+        from backend.api import settings as settings_api
+
+        events = []
+
+        class TrackingDb(_RecordingDb):
+            async def commit(self):
+                events.append("commit")
+                await super().commit()
+
+        async def fake_delete(key):
+            events.append(f"delete:{key}")
+            return True
+
+        m1 = _fake_meeting(id=1, file_size=1000, oss_object_key="meetings/a.mp3")
+        m2 = _fake_meeting(id=2, file_size=2000, oss_object_key="meetings/b.mp3")
+        db = TrackingDb([_FakeResult([m1, m2])])
+        with patch.object(
+            settings_api, "record_action", new=AsyncMock()
+        ), patch.object(
+            settings_api.oss_service,
+            "delete_file",
+            new=AsyncMock(side_effect=fake_delete),
+        ):
+            res = asyncio.run(
+                settings_api.cleanup_audio(
+                    body=settings_api.StorageCleanupRequest(
+                        older_than_days=7, dry_run=False
+                    ),
+                    request=None,
+                    db=db,
+                    user_info={"loginid": "admin", "is_admin": True},
+                )
+            )
+        self.assertEqual(res["deleted_count"], 2)
+        self.assertEqual(events[0], "commit")
+        self.assertEqual(events.count("commit"), 1)
+        self.assertEqual(events.count("delete:meetings/a.mp3"), 1)
+        self.assertEqual(events.count("delete:meetings/b.mp3"), 1)
+
+
+class TaskCancellationGuardExtraTests(unittest.TestCase):
+    def test_mark_retry_or_failed_ignores_cancelled_task(self):
+        from backend.models.meeting import MeetingStatus
+        from backend.models.task_queue import TaskStatus, TaskType
+        from backend.services import task_queue_service as tq
+
+        task = SimpleNamespace(
+            id=9,
+            meeting_id=7,
+            type=TaskType.TRANSCRIBE,
+            status=TaskStatus.FAILED,
+            attempts=1,
+            max_attempts=3,
+            progress=40,
+            progress_text="已取消",
+            error_message="用户已取消",
+            locked_by=None,
+            locked_at=None,
+            next_run_at=None,
+        )
+        meeting = SimpleNamespace(
+            id=7,
+            status=MeetingStatus.UPLOADED,
+            error_message=None,
+            transcript_markdown=None,
+        )
+        state = {"task": task, "meeting": meeting}
+        with patch.object(
+            tq,
+            "AsyncSessionLocal",
+            lambda: WorkerCancellationGuardTests._fake_session(state),
+        ), patch.object(tq, "record_action", new=AsyncMock()) as rec:
+            asyncio.run(tq.mark_retry_or_failed(9, 7, "boom"))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(task.error_message, "用户已取消")
+        self.assertEqual(task.progress_text, "已取消")
+        self.assertEqual(meeting.status, MeetingStatus.UPLOADED)
+        self.assertIsNone(meeting.error_message)
+        rec.assert_not_awaited()
+
+    def test_update_progress_ignores_cancelled_task(self):
+        from backend.models.task_queue import TaskStatus, TaskType
+        from backend.services import task_queue_service as tq
+
+        task = SimpleNamespace(
+            id=9,
+            meeting_id=7,
+            type=TaskType.TRANSCRIBE,
+            status=TaskStatus.FAILED,
+            attempts=1,
+            max_attempts=3,
+            progress=40,
+            progress_text="已取消",
+            error_message="用户已取消",
+            locked_by=None,
+            locked_at=None,
+            next_run_at=None,
+        )
+        state = {"task": task, "meeting": None}
+        with patch.object(
+            tq,
+            "AsyncSessionLocal",
+            lambda: WorkerCancellationGuardTests._fake_session(state),
+        ):
+            asyncio.run(tq.update_progress(9, 90, "ASR 转写中"))
+        self.assertEqual(task.progress, 40)
+        self.assertEqual(task.progress_text, "已取消")
+
+
+class CancelTaskStateGuardTests(unittest.TestCase):
+    def test_cancel_without_active_tasks_preserves_uploading(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _fake_meeting(
+            status=MeetingStatus.UPLOADING,
+            oss_object_key=None,
+            error_message="keep-me",
+        )
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(meeting, "record_action", new=AsyncMock()):
+            res = asyncio.run(
+                meeting.cancel_meeting_task(
+                    meeting_id=7,
+                    request=None,
+                    db=CancelTaskTests._fake_db([]),
+                    user_info={"loginid": "u1"},
+                )
+            )
+        self.assertEqual(m.status, MeetingStatus.UPLOADING)
+        self.assertEqual(m.error_message, "keep-me")
+        self.assertEqual(res, {"cancelled_count": 0, "status": "uploading"})
+
+    def test_cancel_with_tasks_and_missing_audio_key_stays_uploading(self):
+        from backend.api import meeting
+        from backend.models.meeting import MeetingStatus
+
+        m = _fake_meeting(status=MeetingStatus.TRANSCRIBING, oss_object_key=None)
+        with patch.object(
+            meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
+        ), patch.object(meeting, "record_action", new=AsyncMock()):
+            res = asyncio.run(
+                meeting.cancel_meeting_task(
+                    meeting_id=7,
+                    request=None,
+                    db=CancelTaskTests._fake_db([CancelTaskTests._task()]),
+                    user_info={"loginid": "u1"},
+                )
+            )
+        self.assertEqual(m.status, MeetingStatus.UPLOADING)
+        self.assertEqual(res["status"], "uploading")
+
+
+class ConfigReasoningEffortTests(unittest.TestCase):
+    @staticmethod
+    def _session(row_value):
+        class Result:
+            def scalars(self):
+                return self
+
+            def all(self):
+                return [SimpleNamespace(key="LLM_REASONING_EFFORT", value=row_value)]
+
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def execute(self, stmt):
+                return Result()
+
+        return Session
+
+    def test_empty_db_value_overrides_non_empty_env_default(self):
+        import backend.services.config_service as cs
+
+        with patch.object(cs, "AsyncSessionLocal", self._session("")), patch.object(
+            cs.default_settings, "LLM_REASONING_EFFORT", "high"
+        ):
+            cfg = asyncio.run(cs.ConfigService.get_llm_config())
+        self.assertEqual(cfg["reasoning_effort"], "")
+
+    def test_missing_db_value_falls_back_to_env_default(self):
+        import backend.services.config_service as cs
+
+        with patch.object(cs, "AsyncSessionLocal", self._session(None)), patch.object(
+            cs.default_settings, "LLM_REASONING_EFFORT", "medium"
+        ):
+            cfg = asyncio.run(cs.ConfigService.get_llm_config())
+        self.assertEqual(cfg["reasoning_effort"], "medium")
+
+
+class TestLlmConnectionAlignmentTests(unittest.TestCase):
+    @staticmethod
+    def _capture(**kwargs):
+        from backend.services import meeting_service
+
+        captured = {}
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"choices": [{"message": {"content": "连接成功"}}]}
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                captured["payload"] = json
+                return FakeResp()
+
+        with patch("httpx.AsyncClient", lambda *a, **k: FakeClient()):
+            result = asyncio.run(
+                meeting_service.test_llm_connection(
+                    api_endpoint="http://127.0.0.1:6028/v1/chat/completions",
+                    api_key="k",
+                    model="Qwen3-32B",
+                    **kwargs,
+                )
+            )
+        return result, captured["payload"]
+
+    def test_empty_reasoning_effort_sends_chat_template_kwargs(self):
+        result, payload = self._capture(reasoning_effort="", enable_thinking=True)
+        self.assertTrue(result["success"])
+        self.assertNotIn("reasoning_effort", payload)
+        self.assertEqual(
+            payload["chat_template_kwargs"],
+            {"enable_thinking": True, "thinking": True},
+        )
+
+    def test_non_empty_reasoning_effort_omits_chat_template_kwargs(self):
+        result, payload = self._capture(reasoning_effort="high", enable_thinking=True)
+        self.assertTrue(result["success"])
+        self.assertEqual(payload["reasoning_effort"], "high")
+        self.assertNotIn("chat_template_kwargs", payload)
+
+
+class AuditMiddlewareSkipExtraRoutesTests(unittest.TestCase):
+    ROUTES = [
+        ("PUT", "/api/v1/meetings/7/transcript"),
+        ("PUT", "/api/v1/meetings/7/minutes"),
+        ("DELETE", "/api/v1/meetings/7/audio"),
+        ("POST", "/api/v1/meetings/7/task/cancel"),
+        ("PUT", "/api/v1/admin/users/u1"),
+        ("POST", "/api/v1/admin/storage/cleanup-audio"),
+    ]
+
+    def test_six_write_routes_skip_audit_middleware(self):
+        import importlib
+        from starlette.requests import Request
+        from starlette.responses import JSONResponse
+
+        am = importlib.import_module("backend.middleware.audit_middleware")
+
+        async def call_next(_request):
+            return JSONResponse({"success": True})
+
+        for method, path in self.ROUTES:
+            request = Request(
+                {
+                    "type": "http",
+                    "method": method,
+                    "path": path,
+                    "headers": [],
+                    "query_string": b"",
+                    "server": ("testserver", 80),
+                    "scheme": "http",
+                }
+            )
+            with patch.object(am, "record_action", new=AsyncMock()) as rec:
+                resp = asyncio.run(am.audit_middleware(request, call_next))
+            self.assertEqual(resp.status_code, 200, f"{method} {path}")
+            rec.assert_not_awaited()
+
+    def test_unmatched_write_route_still_audited(self):
+        import importlib
+        from starlette.requests import Request
+        from starlette.responses import JSONResponse
+        from backend.api import auth
+
+        am = importlib.import_module("backend.middleware.audit_middleware")
+        token = auth._issue_token(_fake_user(loginid="u1", is_admin=False, is_active=True))
+
+        async def call_next(_request):
+            return JSONResponse({"success": True})
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/meetings/7/unknown-write",
+                "headers": [(b"x-user-info", token.encode())],
+                "query_string": b"",
+                "server": ("testserver", 80),
+                "scheme": "http",
+            }
+        )
+        with patch.object(am, "record_action", new=AsyncMock()) as rec:
+            resp = asyncio.run(am.audit_middleware(request, call_next))
+        self.assertEqual(resp.status_code, 200)
+        rec.assert_awaited_once()
 
 
 if __name__ == "__main__":

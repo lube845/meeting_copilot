@@ -214,7 +214,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Bot, Mic, Save, Plug, HardDrive, Trash2, Eye } from 'lucide-vue-next'
 import api from '@/api'
@@ -252,6 +252,11 @@ const previewingStorage = ref(false)
 const cleaningStorage = ref(false)
 const olderThanDays = ref(30)
 const lastCleanupResult = ref(null)
+
+// 清理天数变化后旧预览结果已失效，避免误用旧结果执行清理
+watch(olderThanDays, () => {
+  lastCleanupResult.value = null
+})
 const storageStats = reactive({
   audio_file_count: 0,
   total_audio_bytes: 0,

@@ -93,17 +93,20 @@ class ConfigService:
             result = await session.execute(select(SystemSettings))
             settings_dict = {s.key: s.value for s in result.scalars().all()}
 
+        raw_reasoning_effort = settings_dict.get("LLM_REASONING_EFFORT")
+        reasoning_effort = (
+            raw_reasoning_effort
+            if raw_reasoning_effort is not None
+            else (default_settings.LLM_REASONING_EFFORT or "")
+        ).strip()
+
         return {
             "api_key": settings_dict.get("LLM_API_KEY") if settings_dict.get("LLM_API_KEY") is not None else default_settings.LLM_API_KEY,
             "model": settings_dict.get("LLM_MODEL") or default_settings.LLM_MODEL,
             "api_endpoint": settings_dict.get("LLM_API_ENDPOINT") or default_settings.LLM_API_ENDPOINT,
             "temperature": float(settings_dict.get("LLM_TEMPERATURE") or default_settings.LLM_TEMPERATURE),
             "max_tokens": int(settings_dict.get("LLM_MAX_TOKENS") or default_settings.LLM_MAX_TOKENS),
-            "reasoning_effort": (
-                settings_dict.get("LLM_REASONING_EFFORT")
-                or default_settings.LLM_REASONING_EFFORT
-                or ""
-            ).strip(),
+            "reasoning_effort": reasoning_effort,
             "enable_thinking": (
                 (settings_dict.get("LLM_ENABLE_THINKING") or "false").strip().lower() == "true"
             ),

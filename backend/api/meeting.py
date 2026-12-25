@@ -670,21 +670,45 @@ async def delete_meeting_audio(
 ):
     """清理会议原始音频（保留转写、段落、纪要及会议状态，释放存储空间）"""
     m = await load_visible_meeting(db, meeting_id, user_info)
+    if m.status in (
+        MeetingStatus.UPLOADING,
+        MeetingStatus.UPLOADED,
+        MeetingStatus.TRANSCRIBING,
+    ):
+        raise HTTPException(
+            status_code=409, detail="会议正在上传或转写中，暂不能清理音频"
+        )
+    active_task = (await db.execute(
+        select(TaskQueue).where(
+            TaskQueue.meeting_id == meeting_id,
+            TaskQueue.type == TaskType.TRANSCRIBE,
+            TaskQueue.status.in_(
+                [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRY]
+            ),
+        ).limit(1)
+    )).scalar_one_or_none()
+    if active_task is not None:
+        raise HTTPException(
+            status_code=409, detail="该会议存在进行中的转写任务，暂不能清理音频"
+        )
+
     object_key = m.oss_object_key
     freed_bytes = int(m.file_size or 0) if object_key else 0
-    object_deleted = False
+    m.oss_object_key = None
+    m.file_size = 0
+    # 先提交 DB 清除引用，成功后再删 MinIO 对象：
+    # 即使对象删除失败也只会残留垃圾对象，不会出现指针悬空/DB 回滚。
+    await db.commit()
 
+    object_deleted = False
     if object_key:
         try:
             await oss_service.delete_file(object_key)
             object_deleted = True
         except Exception as e:
-            # 对象已不存在时按容错处理，仍然清理数据库中的音频引用
+            # 对象已不存在时按容错处理，DB 引用已清理
             logger.warning(f"清理音频对象失败（按已丢失跳过）meeting={meeting_id}: {e}")
 
-    m.oss_object_key = None
-    m.file_size = 0
-    await db.commit()
     await record_action(
         actor=user_info, action="meeting.delete_audio",
         target_type="meeting", target_id=str(meeting_id),
@@ -905,13 +929,16 @@ async def cancel_meeting_task(
         task.locked_by = None
         task.locked_at = None
 
-    if m.meeting_minutes:
-        m.status = MeetingStatus.READY
-    elif m.transcript_markdown:
-        m.status = MeetingStatus.TRANSCRIBED
-    else:
-        m.status = MeetingStatus.UPLOADED
-    m.error_message = None
+    if tasks:
+        if m.meeting_minutes:
+            m.status = MeetingStatus.READY
+        elif m.transcript_markdown:
+            m.status = MeetingStatus.TRANSCRIBED
+        elif m.oss_object_key:
+            m.status = MeetingStatus.UPLOADED
+        else:
+            m.status = MeetingStatus.UPLOADING
+        m.error_message = None
 
     await db.commit()
     await record_action(
@@ -951,7 +978,14 @@ async def stream_meeting_audio(
     db: AsyncSession = Depends(get_db),
 ):
     """HTTP Range 音频流代理（通过 query ticket 鉴权，供 <audio> 标签直接使用）"""
-    _verify_audio_ticket(ticket, meeting_id)
+    ticket_payload = _verify_audio_ticket(ticket, meeting_id)
+
+    # 实时校验票据所属账号仍然有效：被禁用/删除后票据立即失效
+    user_row = (await db.execute(
+        select(User).where(User.loginid == ticket_payload.get("loginid"))
+    )).scalar_one_or_none()
+    if user_row is None or getattr(user_row, "is_active", True) is False:
+        raise HTTPException(status_code=401, detail="账号已被禁用或不存在")
 
     m = await db.get(Meeting, meeting_id)
     if m is None:

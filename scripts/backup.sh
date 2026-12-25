@@ -18,7 +18,7 @@ die()  { printf '[backup] ERROR: %s\n' "$*" >&2; exit 1; }
 env_get() {
   local key="$1" default="${2:-}" value=""
   if [[ -f "$ENV_FILE" ]]; then
-    value="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+    value="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
     # 去掉常见的外层引号
     value="${value%\"}"; value="${value#\"}"
     value="${value%\'}"; value="${value#\'}"

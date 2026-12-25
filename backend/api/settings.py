@@ -7,6 +7,7 @@
 """
 import asyncio
 import logging
+import os
 import shutil
 from datetime import timedelta
 
@@ -71,7 +72,8 @@ async def get_storage_stats(db: AsyncSession = Depends(get_db)):
     )).one()
     audio_file_count, total_audio_bytes = row
 
-    usage = shutil.disk_usage("/workspace")
+    usage_path = "/workspace" if os.path.isdir("/workspace") else os.getcwd()
+    usage = await asyncio.to_thread(shutil.disk_usage, usage_path)
     used_percent = round(usage.used / usage.total * 100, 1) if usage.total else 0.0
     return {
         "audio_file_count": int(audio_file_count or 0),
@@ -115,19 +117,25 @@ async def cleanup_audio(
 
     deleted_count = 0
     freed_bytes = 0
+    object_keys = []
     for m in rows:
         object_key = m.oss_object_key
-        try:
-            await oss_service.delete_file(object_key)
-        except Exception as e:
-            logger.warning(f"清理音频对象失败 meeting={m.id}: {e}")
+        if not object_key:
             continue
+        object_keys.append(object_key)
         freed_bytes += int(m.file_size or 0)
         m.oss_object_key = None
         m.file_size = 0
         deleted_count += 1
 
+    # 先提交 DB 清除引用，再删 MinIO 对象，避免 DB 回滚后指针悬空
     await db.commit()
+    for object_key in object_keys:
+        try:
+            await oss_service.delete_file(object_key)
+        except Exception as e:
+            logger.warning(f"清理音频对象失败（DB 引用已清理）key={object_key}: {e}")
+
     await record_action(
         actor=user_info, action="storage.cleanup_audio",
         target_type="storage", target_id="audio",

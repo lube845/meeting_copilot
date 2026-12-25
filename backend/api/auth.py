@@ -55,17 +55,35 @@ class LoginResponse(BaseModel):
 
 async def get_current_user(
     x_user_info: Optional[str] = Header(None, alias="X-User-Info"),
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """从 X-User-Info 头解出 HMAC 签名后的 token；过期/无效则 401"""
+    """从 X-User-Info 头解出 HMAC 签名后的 token；过期/无效则 401
+
+    只接受会话令牌（scope=session 或历史无 scope 的 token），音频票据
+    （scope=audio）绝不能冒充登录态。每次请求实时查库，确保被禁用/降权
+    的账号立即生效，而不是等 8 小时旧 token 过期。
+    """
     if not x_user_info:
         raise HTTPException(status_code=401, detail="请先登录")
 
     payload = verify_token(x_user_info)
     if not payload:
         raise HTTPException(status_code=401, detail="无效的用户信息或会话已过期")
+    scope = payload.get("scope")
+    if scope is not None and scope != "session":
+        raise HTTPException(status_code=401, detail="无效的用户信息或会话已过期")
     if not payload.get("loginid"):
         raise HTTPException(status_code=401, detail="无效的用户信息")
 
+    result = await db.execute(select(User).where(User.loginid == payload["loginid"]))
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=401, detail="用户不存在或已被删除")
+    if getattr(user, "is_active", True) is False:
+        raise HTTPException(status_code=401, detail="账号已被禁用")
+
+    payload = dict(payload)
+    payload["is_admin"] = bool(user.is_admin)
     return payload
 
 
@@ -102,6 +120,7 @@ def _issue_token(user: User) -> str:
         "name": user.name or user.loginid,
         "is_admin": bool(user.is_admin),
         "auth_source": user.auth_source or "local",
+        "scope": "session",
         "login_time": login_time,
         "exp": login_time + settings.SESSION_EXPIRE_HOURS * 3600,
     }

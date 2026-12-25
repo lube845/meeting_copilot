@@ -272,6 +272,11 @@ async def update_progress(task_id: int, progress: int, text: str) -> None:
             task = await session.get(TaskQueue, task_id)
             if task is None:
                 return
+            if (
+                task.status == TaskStatus.FAILED
+                and task.error_message == CANCELLED_BY_USER_MESSAGE
+            ):
+                return
             task.progress = progress
             task.progress_text = text
 
@@ -328,6 +333,14 @@ async def mark_retry_or_failed(
         async with session.begin():
             task = await session.get(TaskQueue, task_id)
             if task is None:
+                return
+            if (
+                task.status == TaskStatus.FAILED
+                and task.error_message == CANCELLED_BY_USER_MESSAGE
+            ):
+                logger.info(
+                    f"task_queue_worker task_id={task_id} 已被用户取消，跳过失败写回"
+                )
                 return
             task_type = task.type
             if task.attempts < task.max_attempts:

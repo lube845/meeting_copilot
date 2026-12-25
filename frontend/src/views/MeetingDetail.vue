@@ -45,12 +45,19 @@
 
       <!-- 顶部音频播放器 -->
       <div v-if="meeting.has_audio && audioUrl" class="audio-player">
+        <div class="audio-player-head">
+          <el-icon><Volume2 /></el-icon>
+          <span class="audio-player-title">会议录音播放</span>
+          <span class="audio-player-file">{{ meeting.file_name }}</span>
+        </div>
         <audio
           ref="audioRef"
           :src="audioUrl"
           controls
           preload="metadata"
           style="width:100%"
+          @error="handleAudioError"
+          @loadedmetadata="handleAudioLoadedMetadata"
         />
       </div>
 
@@ -165,7 +172,23 @@
                     </div>
                   </div>
                   <div v-else-if="transcript" class="markdown-content" v-html="renderedTranscript" />
-                  <el-empty v-else-if="meeting.status === 'transcribing' || meeting.status === 'uploaded'" description="正在转写中..." />
+                  <el-empty
+                    v-else-if="meeting.status === 'uploaded' && !hasActiveTask"
+                    description="尚未开始转写"
+                  >
+                    <el-button
+                      size="small"
+                      type="primary"
+                      :loading="retrying"
+                      @click="handleRetryTranscribe"
+                    >
+                      开始转写
+                    </el-button>
+                  </el-empty>
+                  <el-empty
+                    v-else-if="meeting.status === 'transcribing' || (meeting.status === 'uploaded' && hasActiveTask)"
+                    description="正在转写中..."
+                  />
                   <el-empty v-else description="暂无转写内容" />
                 </template>
               </div>
@@ -310,9 +333,9 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
-import { Sparkles, Download, Trash2 } from 'lucide-vue-next'
+import { Sparkles, Download, Trash2, Volume2 } from 'lucide-vue-next'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
 import { renderMarkdown } from '@/utils/markdown'
@@ -339,6 +362,7 @@ const cleaningAudio = ref(false)
 
 const audioRef = ref(null)
 const audioUrl = ref('')
+const audioDuration = ref(0)
 const segments = ref([])
 const transcriptView = ref('dialogue')
 const editingTranscript = ref(false)
@@ -397,14 +421,54 @@ const canGenerate = computed(() => {
   return Boolean(form.meeting_time && form.meeting_topic && form.template_key && transcript.value)
 })
 
-// ASR 契约可能给出毫秒时间戳：存在 >1000 的时间值则统一按毫秒 / 1000
-const timestampsAreMillis = computed(() =>
-  segments.value.some((seg) => {
-    const start = Number(seg.start)
-    const end = Number(seg.end)
-    return (Number.isFinite(end) && end > 1000) || (Number.isFinite(start) && start > 1000)
-  })
-)
+const hasActiveTask = computed(() => {
+  const s = task.value?.status
+  return s === 'pending' || s === 'running' || s === 'retry'
+})
+
+// 判断 ASR 时间戳单位：优先看是否有小数（秒）；再看音频真实时长数量级；
+// 都不可用时参考 ASR 契约（默认毫秒），用单句时长中位数区分毫秒/秒。
+const timestampsAreMillis = computed(() => {
+  const list = (segments.value || [])
+    .map((seg) => ({ start: Number(seg.start), end: Number(seg.end) }))
+    .filter((seg) => Number.isFinite(seg.start) || Number.isFinite(seg.end))
+  if (!list.length) return false
+
+  const values = []
+  for (const seg of list) {
+    if (Number.isFinite(seg.start)) values.push(seg.start)
+    if (Number.isFinite(seg.end)) values.push(seg.end)
+  }
+  // 出现非整数浮点（如 1.25 秒）→ 一定是秒
+  if (values.some((v) => !Number.isInteger(v))) return false
+
+  const maxEnd = Math.max(
+    ...list
+      .map((seg) => (Number.isFinite(seg.end) ? seg.end : seg.start))
+      .filter((v) => Number.isFinite(v))
+  )
+  if (!Number.isFinite(maxEnd)) return false
+
+  const duration = Number(audioDuration.value || audioRef.value?.duration)
+  if (Number.isFinite(duration) && duration > 0) {
+    if (maxEnd > duration * 5) return true
+    if (maxEnd <= duration * 1.5) return false
+  }
+
+  const durations = list
+    .map((seg) =>
+      Number.isFinite(seg.end) && Number.isFinite(seg.start) ? seg.end - seg.start : NaN
+    )
+    .filter((d) => Number.isFinite(d) && d > 0)
+    .sort((a, b) => a - b)
+  if (!durations.length) return maxEnd >= 1000
+  const mid = Math.floor(durations.length / 2)
+  const median = durations.length % 2
+    ? durations[mid]
+    : (durations[mid - 1] + durations[mid]) / 2
+  if (maxEnd < 1000) return false
+  return median >= 100
+})
 
 function normalizeSegments(list) {
   return (Array.isArray(list) ? list : []).map((seg) => ({
@@ -443,6 +507,7 @@ function parseSpeakerIndex(speaker) {
 // 实时跟随右侧表单的说话人姓名 / 职称
 function speakerDisplay(speaker, fallbackIndex = 0) {
   const idx = parseSpeakerIndex(speaker)
+  const raw = speaker === null || speaker === undefined ? '' : String(speaker).trim()
   if (idx !== null) {
     const name = (form.speaker_names[idx] || '').trim()
     const title = (form.speaker_titles[idx] || '').trim()
@@ -450,9 +515,11 @@ function speakerDisplay(speaker, fallbackIndex = 0) {
       if (name && title) return `${name}（${title}）`
       return name || title
     }
-    return speaker || `说话人${idx}`
+    // 纯数字 speaker（如 "0" / "1"）格式化为「说话人0」，不直接裸露数字
+    if (/^\d+$/.test(raw)) return `说话人${idx}`
+    return raw || `说话人${idx}`
   }
-  return speaker || `说话人${fallbackIndex}`
+  return raw || `说话人${fallbackIndex}`
 }
 
 function seekToSegment(seg) {
@@ -473,10 +540,60 @@ function seekToSegment(seg) {
   }
 }
 
+let audioRetryCount = 0
+let audioResumeTime = null
+
+function resetAudioRetry() {
+  audioRetryCount = 0
+  audioResumeTime = null
+}
+
+function handleAudioLoadedMetadata() {
+  const duration = Number(audioRef.value?.duration)
+  if (Number.isFinite(duration) && duration > 0) {
+    audioDuration.value = duration
+  }
+}
+
+// 短效票据过期/音频加载出错时自动续期 1 次，并保留 currentTime 恢复播放
+async function handleAudioError() {
+  const currentId = meetingId.value
+  const audio = audioRef.value
+  const resumeTime = audioResumeTime ?? (Number.isFinite(audio?.currentTime) ? audio.currentTime : 0)
+  if (audioRetryCount >= 1) return
+  audioRetryCount += 1
+  try {
+    const res = await api.meeting.play(currentId)
+    if (currentId !== meetingId.value || !res?.play_url) return
+    audioResumeTime = resumeTime || 0
+    audioUrl.value = res.play_url
+    await nextTick()
+    const el = audioRef.value
+    if (!el) return
+    const restore = () => {
+      try {
+        if (audioResumeTime > 0) el.currentTime = audioResumeTime
+      } catch (e) {
+        console.error('恢复播放位置失败', e)
+      }
+      audioResumeTime = null
+      const p = el.play?.()
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+      el.removeEventListener('loadedmetadata', restore)
+    }
+    if (el.readyState >= 1) restore()
+    else el.addEventListener('loadedmetadata', restore)
+  } catch (e) {
+    console.error('音频票据续期失败', e)
+  }
+}
+
 async function loadPlayUrl(currentId) {
   try {
     const res = await api.meeting.play(currentId)
     if (currentId !== meetingId.value) return
+    resetAudioRetry()
+    audioDuration.value = 0
     audioUrl.value = res.play_url || ''
   } catch (e) {
     if (currentId !== meetingId.value) return
@@ -507,6 +624,8 @@ async function saveTranscript() {
     }
     editingTranscript.value = false
     transcriptDraft.value = ''
+    // 保存后切到 Markdown 视图，立即看到刚保存的内容（而不是旧的分段视图）
+    transcriptView.value = 'markdown'
     ElMessage.success('转写全文已保存')
   } catch (e) {
     if (!e?._mcToastShown) {
@@ -860,6 +979,8 @@ watch(meetingId, () => {
   segments.value = []
   transcriptView.value = 'dialogue'
   audioUrl.value = ''
+  audioDuration.value = 0
+  resetAudioRetry()
   editingTranscript.value = false
   editingMinutes.value = false
   transcriptDraft.value = ''
@@ -907,6 +1028,28 @@ onBeforeUnmount(() => {
   background: var(--mc-paper);
   border: 1px solid var(--mc-hairline);
   border-radius: var(--mc-radius-sm);
+}
+
+.audio-player-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  color: var(--mc-ink);
+}
+
+.audio-player-title {
+  font-family: var(--mc-font-display);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.audio-player-file {
+  font-size: 12px;
+  color: var(--mc-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .audio-cleanup-row {

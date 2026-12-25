@@ -8,6 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/docker/.env}"
 
 MYSQL_CONTAINER="${MYSQL_CONTAINER:-meeting_copilot-mysql-1}"
+MINIO_CONTAINER="${MINIO_CONTAINER:-meeting_copilot-minio-1}"
 BACKEND_CONTAINER="${BACKEND_CONTAINER:-meeting_copilot-meeting_copilot_backend-1}"
 MINIO_VOLUME="${MINIO_VOLUME:-meeting_copilot_minio_data}"
 TEMPLATES_VOLUME="${TEMPLATES_VOLUME:-meeting_copilot_meeting_templates}"
@@ -20,7 +21,7 @@ die() { printf '[restore] ERROR: %s\n' "$*" >&2; exit 1; }
 env_get() {
   local key="$1" default="${2:-}" value=""
   if [[ -f "$ENV_FILE" ]]; then
-    value="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+    value="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
     value="${value%\"}"; value="${value#\"}"
     value="${value%\'}"; value="${value#\'}"
   fi
@@ -79,21 +80,36 @@ if [[ "$ASSUME_YES" != "1" ]]; then
   [[ "$answer" == "yes" ]] || die "已取消"
 fi
 
-# 恢复期间暂停后端，避免写入数据库 / MinIO；完成后自动拉起
+# 恢复期间暂停后端与 MinIO，避免写入数据库 / MinIO；完成后（含异常退出）自动拉起
 BACKEND_STOPPED=0
-restart_backend() {
+MINIO_STOPPED=0
+restart_services() {
+  if [[ "$MINIO_STOPPED" == "1" ]]; then
+    log "重新启动 MinIO 容器 $MINIO_CONTAINER ..."
+    docker start "$MINIO_CONTAINER" >/dev/null || true
+    MINIO_STOPPED=0
+  fi
   if [[ "$BACKEND_STOPPED" == "1" ]]; then
     log "重新启动后端容器 $BACKEND_CONTAINER ..."
     docker start "$BACKEND_CONTAINER" >/dev/null || true
+    BACKEND_STOPPED=0
   fi
 }
-trap restart_backend EXIT
+trap restart_services EXIT
 
 if docker inspect "$BACKEND_CONTAINER" >/dev/null 2>&1; then
   if [[ "$(docker inspect -f '{{.State.Running}}' "$BACKEND_CONTAINER")" == "true" ]]; then
     log "停止后端容器 $BACKEND_CONTAINER ..."
     docker stop "$BACKEND_CONTAINER" >/dev/null
     BACKEND_STOPPED=1
+  fi
+fi
+
+if docker inspect "$MINIO_CONTAINER" >/dev/null 2>&1; then
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$MINIO_CONTAINER")" == "true" ]]; then
+    log "停止 MinIO 容器 $MINIO_CONTAINER ..."
+    docker stop "$MINIO_CONTAINER" >/dev/null
+    MINIO_STOPPED=1
   fi
 fi
 
@@ -111,7 +127,7 @@ restore_volume() {
     -v "$volume:/target" \
     -v "$BACKUP_DIR:/backup:ro" \
     "$ALPINE_IMAGE" \
-    sh -c 'set -eu; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; tar xzf "/backup/$1" -C /target' _ "$archive"
+    sh -c 'set -eu; find /target -mindepth 1 -delete; tar xzf "/backup/$1" -C /target' _ "$archive"
 }
 
 log "2/3 恢复 MinIO 数据卷 ($MINIO_VOLUME) ..."
@@ -120,4 +136,5 @@ restore_volume "$MINIO_VOLUME" "minio_data.tar.gz"
 log "3/3 恢复会议纪要模板卷 ($TEMPLATES_VOLUME) ..."
 restore_volume "$TEMPLATES_VOLUME" "meeting_templates.tar.gz"
 
+restart_services
 log "恢复完成。后端启动时会自动执行数据库结构幂等升级。"

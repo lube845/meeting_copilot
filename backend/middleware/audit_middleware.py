@@ -52,6 +52,11 @@ _SKIP_ROUTES = (
     ("POST", re.compile(r"^/api/v1/meetings/init-upload$")),
     ("POST", re.compile(r"^/api/v1/meetings/[^/]+/(?:upload|minutes|retranscribe)$")),
     ("DELETE", re.compile(r"^/api/v1/meetings/[^/]+$")),
+    ("PUT", re.compile(r"^/api/v1/meetings/[^/]+/(?:transcript|minutes)$")),
+    ("DELETE", re.compile(r"^/api/v1/meetings/[^/]+/audio$")),
+    ("POST", re.compile(r"^/api/v1/meetings/[^/]+/task/cancel$")),
+    ("PUT", re.compile(r"^/api/v1/admin/users/[^/]+$")),
+    ("POST", re.compile(r"^/api/v1/admin/storage/cleanup-audio$")),
 )
 
 
@@ -116,13 +121,23 @@ def _infer(method: str, path: str) -> tuple[str | None, str | None, str | None]:
 
 
 async def _try_get_actor(request: Request) -> dict | None:
-    """从 X-User-Info 头解出 actor（HMAC 签名 token）；失败返回 None"""
+    """从 X-User-Info 头解出 actor（HMAC 签名 token）；失败返回 None
+
+    仅接受会话令牌，拒绝 scope=audio 等非会话令牌，避免音频票据被当作
+    已认证用户写入审计或访问接口。
+    """
     try:
         from backend.core.auth_token import verify
         token = request.headers.get("x-user-info")
         if not token:
             return None
-        return verify(token)
+        payload = verify(token)
+        if not payload:
+            return None
+        scope = payload.get("scope")
+        if scope is not None and scope != "session":
+            return None
+        return payload
     except Exception:
         return None
 

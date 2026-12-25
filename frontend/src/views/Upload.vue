@@ -237,11 +237,13 @@ function startPolling(meetingId) {
       ])
       if (token !== pollToken) return
       currentMeeting.value = m
+      const activeStatuses = ['pending', 'running', 'retry']
+      const taskActive = Boolean(t && activeStatuses.includes(t.status))
       if (t) {
         task.value = t
-        realProgress.value = t.progress || 0
         taskFailed.value = t.status === 'failed'
-        if (t.status === 'running' || t.status === 'pending' || t.status === 'retry') {
+        if (taskActive) {
+          realProgress.value = t.progress || 0
           progressText.value = t.progress_text || '处理中...'
         }
       }
@@ -254,6 +256,18 @@ function startPolling(meetingId) {
         } else {
           ElMessage.success('转写完成！')
           emit('completed', m)
+        }
+        return
+      }
+      // 任务被外部取消（如管理端/其他页面取消）或会议回到已上传且无活跃任务时停止轮询
+      if ((t && t.status === 'failed') || (m.status === 'uploaded' && !taskActive)) {
+        finished = true
+        stopPolling()
+        if (t && t.status === 'failed') {
+          progressText.value = t.error_message || '转写任务已取消'
+          ElMessage.warning(t.error_message || '转写任务已取消')
+        } else {
+          progressText.value = '当前没有进行中的转写任务'
         }
         return
       }

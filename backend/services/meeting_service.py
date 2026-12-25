@@ -170,6 +170,11 @@ async def test_llm_connection(
     }
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+    else:
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": bool(enable_thinking),
+            "thinking": bool(enable_thinking),
+        }
 
     start = time.time()
     # 连接测试走同步 HTTP，超时封顶 60s（不能超过 nginx proxy_read_timeout）

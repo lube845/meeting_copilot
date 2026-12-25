@@ -55,6 +55,10 @@ _SKIP_ROUTES = (
     ("PUT", re.compile(r"^/api/v1/meetings/[^/]+/(?:transcript|minutes)$")),
     ("DELETE", re.compile(r"^/api/v1/meetings/[^/]+/audio$")),
     ("POST", re.compile(r"^/api/v1/meetings/[^/]+/task/cancel$")),
+    ("POST", re.compile(r"^/api/v1/meetings/[^/]+/extract-info$")),
+    ("POST", re.compile(r"^/api/v1/meetings/[^/]+/shares$")),
+    ("DELETE", re.compile(r"^/api/v1/meetings/[^/]+/shares/[^/]+$")),
+    ("POST", re.compile(r"^/api/v1/meetings/[^/]+/minutes/history/[^/]+/restore$")),
     ("PUT", re.compile(r"^/api/v1/admin/users/[^/]+$")),
     ("POST", re.compile(r"^/api/v1/admin/storage/cleanup-audio$")),
 )

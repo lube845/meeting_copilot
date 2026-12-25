@@ -68,6 +68,12 @@ class MeetingResponse(MeetingBase):
     has_audio: bool = Field(
         False, description="是否有已上传音频（供前端判断能否重新转写）"
     )
+    is_shared: bool = Field(
+        False, description="是否为他人只读分享给我的会议"
+    )
+    can_edit: bool = Field(
+        True, description="当前用户是否可编辑（归属人/管理员为 True，只读分享为 False）"
+    )
 
     class Config:
         from_attributes = True
@@ -108,6 +114,24 @@ class MeetingTranscriptUpdateRequest(BaseModel):
 class MeetingMinutesUpdateRequest(BaseModel):
     """在线编辑会议纪要"""
     meeting_minutes: str = Field(..., description="会议纪要 Markdown")
+
+
+# ---------- AI 智能提取会议信息 ----------
+
+class MeetingExtractInfoResponse(BaseModel):
+    """AI 从转写中提取的预填信息（不直接落库）"""
+    meeting_topic: str = ""
+    meeting_agenda: str = ""
+    meeting_address: str = ""
+    speaker_names: List[str] = Field(default_factory=list)
+    speaker_titles: List[str] = Field(default_factory=list)
+
+
+# ---------- 会议只读分享 ----------
+
+class MeetingShareRequest(BaseModel):
+    """批量分享会议给同事"""
+    loginids: List[str] = Field(default_factory=list, description="被分享人 loginid 列表")
 
 # ---------- Transcript ----------
 

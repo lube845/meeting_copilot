@@ -9,12 +9,31 @@
             <el-tag :type="statusTagType(meeting.status)" size="small">
               {{ statusLabel(meeting.status) }}
             </el-tag>
+            <el-tag
+              v-if="meeting.is_shared || !canEdit"
+              type="info"
+              effect="light"
+              size="small"
+            >
+              只读分享
+            </el-tag>
             <span class="meta-info">
                 创建：{{ formatDate(meeting.created_at) }}
               </span>
             <span v-if="isAdmin && meeting.owner_loginid" class="meta-info">
                 归属人：{{ meeting.owner_loginid }}
               </span>
+            <el-button
+              v-if="canEdit"
+              class="share-btn"
+              size="small"
+              type="primary"
+              plain
+              @click="openShareDialog"
+            >
+              <el-icon><Share2 /></el-icon>
+              分享
+            </el-button>
           </div>
         </template>
       </el-page-header>
@@ -28,6 +47,7 @@
             style="flex: 1;"
           />
           <el-button
+            v-if="canEdit"
             size="small"
             type="danger"
             plain
@@ -49,6 +69,22 @@
           <el-icon><Volume2 /></el-icon>
           <span class="audio-player-title">会议录音播放</span>
           <span class="audio-player-file">{{ meeting.file_name }}</span>
+          <div class="audio-player-controls">
+            <label class="follow-switch">
+              <span>自动跟随</span>
+              <el-switch v-model="autoFollow" size="small" />
+            </label>
+            <el-button-group class="speed-group" size="small">
+              <el-button
+                v-for="item in playbackRates"
+                :key="item.value"
+                :type="playbackRate === item.value ? 'primary' : ''"
+                @click="setPlaybackRate(item.value)"
+              >
+                {{ item.label }}
+              </el-button>
+            </el-button-group>
+          </div>
         </div>
         <audio
           ref="audioRef"
@@ -56,6 +92,7 @@
           controls
           preload="metadata"
           style="width:100%"
+          @timeupdate="handleAudioTimeUpdate"
           @error="handleAudioError"
           @loadedmetadata="handleAudioLoadedMetadata"
         />
@@ -63,7 +100,7 @@
 
       <!-- 清理原音频（转写/纪要存在时提供，释放 MinIO 存储） -->
       <div
-        v-if="meeting.has_audio && (transcript || meeting.meeting_minutes)"
+        v-if="canEdit && meeting.has_audio && (transcript || meeting.meeting_minutes)"
         class="audio-cleanup-row"
       >
         <el-button
@@ -89,7 +126,7 @@
         class="error-alert"
       >
         <template #default>
-          <div style="margin-top: 8px;">
+          <div v-if="canEdit" style="margin-top: 8px;">
             <el-button size="small" type="primary" :loading="retrying" @click="handleRetryTranscribe">
               重新转写
             </el-button>
@@ -120,8 +157,40 @@
                       Markdown 全文
                     </el-button>
                   </el-button-group>
+                  <div v-if="transcript && !editingTranscript" class="search-bar">
+                    <el-input
+                      v-model="searchKeyword"
+                      size="small"
+                      clearable
+                      placeholder="搜索转写全文"
+                      class="search-input"
+                    >
+                      <template #prefix>
+                        <el-icon><Search /></el-icon>
+                      </template>
+                    </el-input>
+                    <span v-if="normalizedSearchKeyword" class="search-count">
+                      {{ searchCounterText }}
+                    </span>
+                    <el-button-group size="small">
+                      <el-button
+                        :disabled="!searchTotal"
+                        title="上一条"
+                        @click="goPrevSearchHit"
+                      >
+                        <el-icon><ChevronLeft /></el-icon>
+                      </el-button>
+                      <el-button
+                        :disabled="!searchTotal"
+                        title="下一条"
+                        @click="goNextSearchHit"
+                      >
+                        <el-icon><ChevronRight /></el-icon>
+                      </el-button>
+                    </el-button-group>
+                  </div>
                 </div>
-                <div class="toolbar-right">
+                <div class="toolbar-right" v-if="canEdit">
                   <template v-if="!editingTranscript">
                     <el-button size="small" @click="startEditTranscript">编辑</el-button>
                   </template>
@@ -138,7 +207,7 @@
                   </template>
                 </div>
               </div>
-              <div class="content-area">
+              <div ref="transcriptContentRef" class="content-area">
                 <template v-if="editingTranscript">
                   <el-input
                     v-model="transcriptDraft"
@@ -156,9 +225,22 @@
                       v-for="(seg, idx) in segments"
                       :key="idx"
                       class="segment-item"
+                      :class="{ 'is-active': activeSegmentIdx === idx }"
+                      :data-segment-index="idx"
                     >
                       <div class="segment-meta">
-                        <span class="segment-speaker">{{ speakerDisplay(seg.speaker, idx) }}</span>
+                        <button
+                          v-if="canEdit && speakerIndexFor(seg.speaker) !== null"
+                          type="button"
+                          class="segment-speaker segment-speaker-btn"
+                          title="点击编辑说话人姓名与职称"
+                          @click="openSpeakerDialog(speakerIndexFor(seg.speaker))"
+                        >
+                          {{ speakerDisplay(seg.speaker, idx) }}
+                        </button>
+                        <span v-else class="segment-speaker">
+                          {{ speakerDisplay(seg.speaker, idx) }}
+                        </span>
                         <button
                           v-if="hasTimestamp(seg)"
                           type="button"
@@ -168,15 +250,20 @@
                           {{ formatSegmentTime(seg.start) }} - {{ formatSegmentTime(seg.end) }}
                         </button>
                       </div>
-                      <div class="segment-text">{{ seg.text }}</div>
+                      <div class="segment-text" v-html="renderSegmentText(seg, idx)"></div>
                     </div>
                   </div>
-                  <div v-else-if="transcript" class="markdown-content" v-html="renderedTranscript" />
+                  <div
+                    v-else-if="transcript"
+                    class="markdown-content"
+                    v-html="usingMarkdownView ? markdownSearchResult.html : renderedTranscript"
+                  />
                   <el-empty
                     v-else-if="meeting.status === 'uploaded' && !hasActiveTask"
                     description="尚未开始转写"
                   >
                     <el-button
+                      v-if="canEdit"
                       size="small"
                       type="primary"
                       :loading="retrying"
@@ -195,8 +282,29 @@
             </el-tab-pane>
             <el-tab-pane label="会议纪要" name="minutes">
               <div class="content-toolbar">
-                <div class="toolbar-left"></div>
-                <div class="toolbar-right">
+                <div class="toolbar-left">
+                  <el-button
+                    size="small"
+                    :disabled="!meeting.meeting_minutes"
+                    @click="handleCopyMinutesMarkdown"
+                  >
+                    <el-icon><Copy /></el-icon>
+                    复制 Markdown
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="!meeting.meeting_minutes"
+                    @click="handleCopyMinutesPlain"
+                  >
+                    <el-icon><Copy /></el-icon>
+                    复制纯文本
+                  </el-button>
+                  <el-button size="small" @click="openHistoryDrawer">
+                    <el-icon><History /></el-icon>
+                    历史版本
+                  </el-button>
+                </div>
+                <div class="toolbar-right" v-if="canEdit">
                   <template v-if="!editingMinutes">
                     <el-button size="small" @click="startEditMinutes">编辑</el-button>
                   </template>
@@ -222,7 +330,10 @@
                   placeholder="编辑会议纪要（支持 Markdown）"
                 />
                 <div v-else-if="meeting.meeting_minutes" class="markdown-content" v-html="renderedMinutes" />
-                <el-empty v-else description="尚未生成会议纪要，请在右侧填写信息并点击生成" />
+                <el-empty
+                  v-else
+                  :description="canEdit ? '尚未生成会议纪要，请在右侧填写信息并点击生成' : '尚未生成会议纪要'"
+                />
               </div>
             </el-tab-pane>
             <el-tab-pane label="合并预览" name="combined">
@@ -239,21 +350,52 @@
       <div class="right-pane">
         <el-card>
           <template #header>
-            <span class="card-title">会议信息</span>
+            <div class="card-header-row">
+              <span class="card-title">会议信息</span>
+              <el-button
+                v-if="canEdit && transcript"
+                size="small"
+                type="primary"
+                plain
+                :loading="extractingInfo"
+                @click="handleExtractInfo"
+              >
+                <el-icon><Sparkles /></el-icon>
+                AI 智能提取
+              </el-button>
+            </div>
           </template>
 
           <el-form :model="form" label-width="84px" label-position="top" size="default">
             <el-form-item label="会议时间" required>
-              <el-input v-model="form.meeting_time" placeholder="例如：2025-10-30 14:00" />
+              <el-input
+                v-model="form.meeting_time"
+                :disabled="!canEdit"
+                placeholder="例如：2025-10-30 14:00"
+              />
             </el-form-item>
             <el-form-item label="会议主题" required>
-              <el-input v-model="form.meeting_topic" placeholder="请输入会议主题" />
+              <el-input
+                v-model="form.meeting_topic"
+                :disabled="!canEdit"
+                placeholder="请输入会议主题"
+              />
             </el-form-item>
             <el-form-item label="会议议题">
-              <el-input v-model="form.meeting_agenda" type="textarea" :rows="2" placeholder="可选，会议具体议题" />
+              <el-input
+                v-model="form.meeting_agenda"
+                :disabled="!canEdit"
+                type="textarea"
+                :rows="2"
+                placeholder="可选，会议具体议题"
+              />
             </el-form-item>
             <el-form-item label="会议地址">
-              <el-input v-model="form.meeting_address" placeholder="可选，会议召开地点或线上会议链接" />
+              <el-input
+                v-model="form.meeting_address"
+                :disabled="!canEdit"
+                placeholder="可选，会议召开地点或线上会议链接"
+              />
             </el-form-item>
 
             <el-form-item v-if="meeting.speaker_cnt > 0">
@@ -265,12 +407,14 @@
                   <span class="speaker-label">说话人{{ i - 1 }}</span>
                   <el-input
                     v-model="form.speaker_names[i - 1]"
+                    :disabled="!canEdit"
                     placeholder="姓名"
                     size="small"
                     style="flex: 1;"
                   />
                   <el-input
                     v-model="form.speaker_titles[i - 1]"
+                    :disabled="!canEdit"
                     placeholder="职称"
                     size="small"
                     style="flex: 1;"
@@ -280,7 +424,12 @@
             </el-form-item>
 
             <el-form-item label="会议纪要模板" required>
-              <el-select v-model="form.template_key" placeholder="选择模板" style="width: 100%;">
+              <el-select
+                v-model="form.template_key"
+                :disabled="!canEdit"
+                placeholder="选择模板"
+                style="width: 100%;"
+              >
                 <el-option
                   v-for="(content, key) in templates"
                   :key="key"
@@ -290,7 +439,7 @@
               </el-select>
             </el-form-item>
 
-            <el-form-item>
+            <el-form-item v-if="canEdit">
               <el-button
                 type="primary"
                 :loading="generating"
@@ -319,17 +468,191 @@
     </div>
 
     <el-empty v-else-if="!loading" description="会议不存在" />
+
+    <!-- 纪要历史版本抽屉 -->
+    <el-drawer
+      v-model="historyDrawerVisible"
+      title="纪要历史版本"
+      size="520px"
+      destroy-on-close
+    >
+      <div v-loading="historyLoading" class="history-drawer-body">
+        <el-empty
+          v-if="!historyLoading && !historyItems.length"
+          description="暂无历史版本"
+        />
+        <div v-for="item in historyItems" :key="item.id" class="history-item">
+          <div class="history-item-head">
+            <div class="history-version-row">
+              <span class="history-version">v{{ item.version_no }}</span>
+              <el-tag size="small" :type="historySourceTagType(item.source)">
+                {{ historySourceLabel(item.source) }}
+              </el-tag>
+              <span class="history-time">{{ formatDate(item.created_at) }}</span>
+            </div>
+            <div class="history-template">模板：{{ item.template_key || '—' }}</div>
+          </div>
+          <div
+            v-if="expandedHistory[item.id]"
+            class="history-content markdown-content"
+            v-html="renderMarkdown(item.content)"
+          />
+          <div v-else class="history-preview">
+            {{ item.preview || '（空）' }}{{ (item.content || '').length > (item.preview || '').length ? '…' : '' }}
+          </div>
+          <div class="history-actions">
+            <el-button
+              size="small"
+              link
+              type="primary"
+              @click="toggleHistoryExpand(item)"
+            >
+              {{ expandedHistory[item.id] ? '收起全文' : '展开全文' }}
+            </el-button>
+            <el-button
+              v-if="canEdit"
+              size="small"
+              type="primary"
+              plain
+              :loading="restoringHistoryId === item.id"
+              @click="handleRestoreHistory(item)"
+            >
+              <el-icon><RotateCcw /></el-icon>
+              恢复此版本
+            </el-button>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- 说话人姓名/职称编辑弹窗 -->
+    <el-dialog
+      v-model="speakerDialogVisible"
+      title="编辑说话人"
+      width="360px"
+      append-to-body
+    >
+      <el-form label-position="top" size="default" @submit.prevent>
+        <el-form-item label="姓名">
+          <el-input
+            v-model="speakerEdit.name"
+            placeholder="请输入姓名"
+            @keyup.enter="confirmSpeakerEdit"
+          />
+        </el-form-item>
+        <el-form-item label="职称">
+          <el-input
+            v-model="speakerEdit.title"
+            placeholder="请输入职称"
+            @keyup.enter="confirmSpeakerEdit"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="speakerDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="confirmSpeakerEdit">确定</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 分享会议弹窗 -->
+    <el-dialog
+      v-model="shareDialogVisible"
+      title="分享会议"
+      width="580px"
+      :close-on-click-modal="false"
+    >
+      <div v-loading="shareLoading" class="share-dialog-body">
+        <div class="share-section">
+          <div class="share-section-title">添加同事</div>
+          <div class="share-add-row">
+            <el-select
+              v-model="shareSelectedLoginids"
+              multiple
+              filterable
+              remote
+              :remote-method="handleShareCandidateSearch"
+              :loading="shareCandidateLoading"
+              placeholder="搜索姓名 / 账号 / 部门"
+              style="flex: 1;"
+            >
+              <el-option
+                v-for="user in shareCandidateOptions"
+                :key="user.loginid"
+                :label="shareCandidateLabel(user)"
+                :value="user.loginid"
+                :disabled="isAlreadyShared(user.loginid)"
+              />
+            </el-select>
+            <el-button
+              type="primary"
+              :loading="addingShares"
+              :disabled="!shareSelectedLoginids.length"
+              @click="handleAddShares"
+            >
+              添加分享
+            </el-button>
+          </div>
+        </div>
+        <div class="share-section">
+          <div class="share-section-title">已分享同事（{{ shareItems.length }}）</div>
+          <el-empty
+            v-if="!shareItems.length"
+            description="暂未分享给其他同事"
+            :image-size="60"
+          />
+          <div v-for="share in shareItems" :key="share.loginid" class="share-item">
+            <div class="share-item-info">
+              <div class="share-item-name">
+                {{ share.name || share.loginid }}
+                <span class="share-item-loginid">{{ share.loginid }}</span>
+              </div>
+              <div class="share-item-dept">{{ share.department || '—' }}</div>
+            </div>
+            <el-button
+              size="small"
+              link
+              type="danger"
+              :loading="removingShareLoginid === share.loginid"
+              @click="handleRemoveShare(share)"
+            >
+              移除
+            </el-button>
+          </div>
+        </div>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
-import { Sparkles, Download, Trash2, Volume2 } from 'lucide-vue-next'
+import {
+  Sparkles,
+  Download,
+  Trash2,
+  Volume2,
+  Share2,
+  History,
+  Copy,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+} from 'lucide-vue-next'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { formatDate } from '@/utils/timezone'
 import { renderMarkdown } from '@/utils/markdown'
 import { downloadFile } from '@/utils/docx'
+import { copyText } from '@/utils/clipboard'
+import { markdownToPlainText } from '@/utils/text'
+import {
+  escapeHtml,
+  findMatches,
+  highlightPlainText,
+  highlightRenderedHtml,
+  normalizeKeyword,
+} from '@/utils/search'
 import { getUserInfo } from '@/utils/auth'
 import api from '@/api'
 
@@ -341,6 +664,8 @@ const isAdmin = computed(() => !!getUserInfo()?.is_admin)
 
 const loading = ref(false)
 const meeting = ref(null)
+// 只读分享用户接口返回 can_edit=false；缺省值保持可编辑以兼容旧响应
+const canEdit = computed(() => meeting.value?.can_edit !== false)
 const transcript = ref('')
 const templates = ref({})
 const activeTab = ref('transcript')
@@ -361,6 +686,51 @@ const savingTranscript = ref(false)
 const editingMinutes = ref(false)
 const minutesDraft = ref('')
 const savingMinutes = ref(false)
+
+// 播放跟读
+const autoFollow = ref(true)
+const activeSegmentIdx = ref(-1)
+const playbackRate = ref(1)
+const playbackRates = [
+  { value: 1, label: '1x' },
+  { value: 1.25, label: '1.25x' },
+  { value: 1.5, label: '1.5x' },
+  { value: 2, label: '2x' },
+]
+const transcriptContentRef = ref(null)
+
+// 转写关键词搜索
+const searchKeyword = ref('')
+const searchCurrentIndex = ref(0)
+const normalizedSearchKeyword = computed(() => normalizeKeyword(searchKeyword.value))
+const usingMarkdownView = computed(
+  () => transcriptView.value === 'markdown' || !segments.value.length
+)
+
+// 纪要历史版本
+const historyDrawerVisible = ref(false)
+const historyLoading = ref(false)
+const historyItems = ref([])
+const expandedHistory = reactive({})
+const restoringHistoryId = ref(null)
+
+// 说话人编辑
+const speakerDialogVisible = ref(false)
+const speakerEdit = reactive({ index: 0, name: '', title: '' })
+
+// AI 智能提取
+const extractingInfo = ref(false)
+
+// 分享弹窗
+const shareDialogVisible = ref(false)
+const shareLoading = ref(false)
+const shareCandidateLoading = ref(false)
+const shareCandidates = ref([])
+const shareCandidateCache = reactive({})
+const shareSelectedLoginids = ref([])
+const shareItems = ref([])
+const addingShares = ref(false)
+const removingShareLoginid = ref(null)
 
 const form = reactive({
   meeting_time: '',
@@ -405,6 +775,65 @@ const renderedCombined = computed(() => {
   if (m.meeting_minutes) parts.push(`# 会议纪要\n\n${m.meeting_minutes}`)
   if (transcript.value) parts.push(`# 转写全文\n\n${transcript.value}`)
   return parts.length ? renderMarkdown(parts.join('\n\n---\n\n')) : ''
+})
+
+const dialogueSearch = computed(() => {
+  const keyword = normalizedSearchKeyword.value
+  let total = 0
+  const perSegment = segments.value.map((seg) => {
+    const matches = keyword ? findMatches(seg.text, keyword) : []
+    const startIndex = total
+    total += matches.length
+    return { matches, startIndex }
+  })
+  return { perSegment, total }
+})
+
+const markdownSearchResult = computed(() => {
+  if (!transcript.value) return { html: '', total: 0 }
+  if (!normalizedSearchKeyword.value) {
+    return { html: renderedTranscript.value, total: 0 }
+  }
+  const result = highlightRenderedHtml(
+    renderedTranscript.value,
+    normalizedSearchKeyword.value,
+    searchCurrentIndex.value
+  )
+  return { html: result.html, total: result.count }
+})
+
+const searchTotal = computed(() => (
+  usingMarkdownView.value
+    ? markdownSearchResult.value.total
+    : dialogueSearch.value.total
+))
+
+const searchCounterText = computed(() => {
+  const total = searchTotal.value
+  if (!total) return '0 / 0'
+  const current = Math.min(Math.max(searchCurrentIndex.value, 0), total - 1)
+  return `${current + 1} / ${total}`
+})
+
+watch([searchKeyword, usingMarkdownView], () => {
+  searchCurrentIndex.value = 0
+})
+
+watch(searchTotal, (total) => {
+  if (searchCurrentIndex.value >= total) searchCurrentIndex.value = 0
+})
+
+const shareCandidateOptions = computed(() => {
+  const map = new Map()
+  shareCandidates.value.forEach((user) => {
+    if (user?.loginid) map.set(user.loginid, user)
+  })
+  shareSelectedLoginids.value.forEach((loginid) => {
+    if (!map.has(loginid) && shareCandidateCache[loginid]) {
+      map.set(loginid, shareCandidateCache[loginid])
+    }
+  })
+  return Array.from(map.values())
 })
 
 const canGenerate = computed(() => {
@@ -512,6 +941,88 @@ function speakerDisplay(speaker, fallbackIndex = 0) {
   return raw || `说话人${fallbackIndex}`
 }
 
+function speakerIndexFor(speaker) {
+  return parseSpeakerIndex(speaker)
+}
+
+function openSpeakerDialog(idx) {
+  if (!canEdit.value || idx === null || idx === undefined) return
+  const speakerIdx = Number(idx)
+  if (!Number.isFinite(speakerIdx) || speakerIdx < 0) return
+  speakerEdit.index = speakerIdx
+  speakerEdit.name = form.speaker_names[speakerIdx] || ''
+  speakerEdit.title = form.speaker_titles[speakerIdx] || ''
+  speakerDialogVisible.value = true
+}
+
+function confirmSpeakerEdit() {
+  if (!canEdit.value) {
+    speakerDialogVisible.value = false
+    return
+  }
+  const idx = speakerEdit.index
+  const name = String(speakerEdit.name || '').trim()
+  const title = String(speakerEdit.title || '').trim()
+  while (form.speaker_names.length <= idx) form.speaker_names.push('')
+  while (form.speaker_titles.length <= idx) form.speaker_titles.push('')
+  form.speaker_names[idx] = name
+  form.speaker_titles[idx] = title
+  speakerDialogVisible.value = false
+  ElMessage.success('说话人信息已更新')
+}
+
+function renderSegmentText(seg, idx) {
+  const raw = seg?.text ?? ''
+  const keyword = normalizedSearchKeyword.value
+  if (!keyword) return escapeHtml(raw)
+  const info = dialogueSearch.value.perSegment[idx]
+  if (!info) return escapeHtml(raw)
+  return highlightPlainText(raw, keyword, {
+    currentIndex: searchCurrentIndex.value,
+    startIndex: info.startIndex,
+  }).html
+}
+
+function currentHitSegmentIndex() {
+  const current = searchCurrentIndex.value
+  return dialogueSearch.value.perSegment.findIndex(
+    (entry) =>
+      entry.matches.length > 0 &&
+      current >= entry.startIndex &&
+      current < entry.startIndex + entry.matches.length
+  )
+}
+
+async function scrollCurrentSearchHit() {
+  await nextTick()
+  const container = transcriptContentRef.value
+  if (!container) return
+  if (usingMarkdownView.value) {
+    const target = container.querySelector('.markdown-content .search-hit.is-current')
+    target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    return
+  }
+  const segIdx = currentHitSegmentIndex()
+  if (segIdx < 0) return
+  const segmentEl = container.querySelector(`[data-segment-index="${segIdx}"]`)
+  const target = segmentEl?.querySelector('.search-hit.is-current') || segmentEl
+  target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+}
+
+function goNextSearchHit() {
+  const total = searchTotal.value
+  if (!total) return
+  searchCurrentIndex.value = (searchCurrentIndex.value + 1) % total
+  scrollCurrentSearchHit()
+}
+
+function goPrevSearchHit() {
+  const total = searchTotal.value
+  if (!total) return
+  searchCurrentIndex.value = (searchCurrentIndex.value - 1 + total) % total
+  scrollCurrentSearchHit()
+}
+
 function seekToSegment(seg) {
   const audio = audioRef.value
   if (!audio) {
@@ -530,6 +1041,69 @@ function seekToSegment(seg) {
   }
 }
 
+function findActiveSegmentIndex(time) {
+  const list = segments.value || []
+  for (let i = 0; i < list.length; i += 1) {
+    const seg = list[i]
+    if (!hasTimestamp(seg)) continue
+    const start = toSeconds(seg.start)
+    let end = null
+    if (seg.end !== null && seg.end !== undefined && Number.isFinite(Number(seg.end))) {
+      end = toSeconds(seg.end)
+    } else {
+      const next = list.slice(i + 1).find(hasTimestamp)
+      end = next ? toSeconds(next.start) : null
+    }
+    if (time >= start && (end === null || time < end)) return i
+  }
+  return -1
+}
+
+function scrollSegmentIntoView(idx) {
+  if (idx < 0 || !transcriptContentRef.value) return
+  const el = transcriptContentRef.value.querySelector(`[data-segment-index="${idx}"]`)
+  el?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+}
+
+function handleAudioTimeUpdate() {
+  const audio = audioRef.value
+  if (!audio) return
+  const time = Number(audio.currentTime)
+  if (!Number.isFinite(time)) return
+  const nextIdx = findActiveSegmentIndex(time)
+  if (nextIdx === activeSegmentIdx.value) return
+  activeSegmentIdx.value = nextIdx
+  if (
+    nextIdx >= 0 &&
+    autoFollow.value &&
+    !usingMarkdownView.value &&
+    !editingTranscript.value
+  ) {
+    nextTick(() => scrollSegmentIntoView(nextIdx))
+  }
+}
+
+function setPlaybackRate(rate) {
+  const value = Number(rate) || 1
+  playbackRate.value = value
+  const audio = audioRef.value
+  if (audio) {
+    audio.defaultPlaybackRate = value
+    audio.playbackRate = value
+  }
+}
+
+watch(autoFollow, (enabled) => {
+  if (
+    enabled &&
+    activeSegmentIdx.value >= 0 &&
+    !usingMarkdownView.value &&
+    !editingTranscript.value
+  ) {
+    nextTick(() => scrollSegmentIntoView(activeSegmentIdx.value))
+  }
+})
+
 let audioRetryCount = 0
 let audioResumeTime = null
 
@@ -539,9 +1113,15 @@ function resetAudioRetry() {
 }
 
 function handleAudioLoadedMetadata() {
-  const duration = Number(audioRef.value?.duration)
+  const audio = audioRef.value
+  const duration = Number(audio?.duration)
   if (Number.isFinite(duration) && duration > 0) {
     audioDuration.value = duration
+  }
+  // 更换 src / 续期重载后保持用户选定的倍速
+  if (audio) {
+    audio.defaultPlaybackRate = playbackRate.value
+    audio.playbackRate = playbackRate.value
   }
 }
 
@@ -593,6 +1173,7 @@ async function loadPlayUrl(currentId) {
 }
 
 function startEditTranscript() {
+  if (!canEdit.value) return
   transcriptDraft.value = transcript.value || ''
   editingTranscript.value = true
 }
@@ -603,6 +1184,7 @@ function cancelEditTranscript() {
 }
 
 async function saveTranscript() {
+  if (!canEdit.value) return
   savingTranscript.value = true
   try {
     const updated = await api.meeting.updateTranscript(meetingId.value, transcriptDraft.value)
@@ -627,6 +1209,7 @@ async function saveTranscript() {
 }
 
 function startEditMinutes() {
+  if (!canEdit.value) return
   minutesDraft.value = meeting.value?.meeting_minutes || ''
   editingMinutes.value = true
 }
@@ -637,6 +1220,7 @@ function cancelEditMinutes() {
 }
 
 async function saveMinutes() {
+  if (!canEdit.value) return
   savingMinutes.value = true
   try {
     const updated = await api.meeting.updateMinutes(meetingId.value, minutesDraft.value)
@@ -657,7 +1241,279 @@ async function saveMinutes() {
   }
 }
 
+async function handleCopyMinutesMarkdown() {
+  const minutes = meeting.value?.meeting_minutes || ''
+  if (!minutes) {
+    ElMessage.warning('暂无可复制的会议纪要')
+    return
+  }
+  const ok = await copyText(minutes)
+  if (ok) ElMessage.success('已复制 Markdown 格式纪要')
+  else ElMessage.error('复制失败，请手动选择文本复制')
+}
+
+async function handleCopyMinutesPlain() {
+  const minutes = meeting.value?.meeting_minutes || ''
+  if (!minutes) {
+    ElMessage.warning('暂无可复制的会议纪要')
+    return
+  }
+  const plain = markdownToPlainText(minutes)
+  if (!plain) {
+    ElMessage.warning('纪要内容为空，无法复制')
+    return
+  }
+  const ok = await copyText(plain)
+  if (ok) ElMessage.success('已复制纯文本纪要')
+  else ElMessage.error('复制失败，请手动选择文本复制')
+}
+
+function historySourceLabel(source) {
+  const labels = {
+    llm: 'AI生成',
+    manual_edit: '手动编辑',
+    restore: '版本恢复',
+  }
+  return labels[source] || source || '历史版本'
+}
+
+function historySourceTagType(source) {
+  if (source === 'llm') return 'success'
+  if (source === 'manual_edit') return 'warning'
+  if (source === 'restore') return 'info'
+  return 'info'
+}
+
+function openHistoryDrawer() {
+  historyDrawerVisible.value = true
+  loadMinutesHistory()
+}
+
+async function loadMinutesHistory() {
+  const currentId = meetingId.value
+  historyLoading.value = true
+  try {
+    const res = await api.meeting.minutesHistory(currentId)
+    if (currentId !== meetingId.value) return
+    historyItems.value = Array.isArray(res?.items) ? res.items : []
+  } catch (e) {
+    if (currentId === meetingId.value && !e?._mcToastShown) {
+      ElMessage.error('加载历史版本失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    if (currentId === meetingId.value) historyLoading.value = false
+  }
+}
+
+function toggleHistoryExpand(item) {
+  expandedHistory[item.id] = !expandedHistory[item.id]
+}
+
+async function handleRestoreHistory(item) {
+  if (!canEdit.value || !item?.id) return
+  try {
+    await ElMessageBox.confirm(
+      `确定恢复到 v${item.version_no} 版本吗？当前会议纪要将自动保存为历史版本。`,
+      '恢复历史版本',
+      {
+        type: 'warning',
+        confirmButtonText: '确定恢复',
+        cancelButtonText: '取消',
+      }
+    )
+  } catch {
+    return
+  }
+  const currentId = meetingId.value
+  restoringHistoryId.value = item.id
+  try {
+    const updated = await api.meeting.restoreMinutes(currentId, item.id)
+    if (currentId !== meetingId.value) return
+    if (updated && typeof updated === 'object') {
+      meeting.value = updated
+    } else if (meeting.value) {
+      meeting.value = { ...meeting.value, meeting_minutes: item.content || '' }
+    }
+    editingMinutes.value = false
+    minutesDraft.value = ''
+    ElMessage.success(`已恢复到 v${item.version_no} 版本`)
+    await loadMinutesHistory()
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('恢复失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    if (restoringHistoryId.value === item.id) restoringHistoryId.value = null
+  }
+}
+
+async function handleExtractInfo() {
+  if (!canEdit.value || !transcript.value) return
+  extractingInfo.value = true
+  try {
+    const res = await api.meeting.extractInfo(meetingId.value)
+    const payload = res && typeof res === 'object'
+      ? (res.data && typeof res.data === 'object' ? res.data : res)
+      : {}
+
+    let applied = 0
+    const applyTextField = (key) => {
+      const value = payload[key]
+      if (typeof value === 'string' && value.trim()) {
+        form[key] = value.trim()
+        applied += 1
+      }
+    }
+    applyTextField('meeting_topic')
+    applyTextField('meeting_agenda')
+    applyTextField('meeting_address')
+
+    const speakerNames = Array.isArray(payload.speaker_names) ? payload.speaker_names : []
+    const speakerTitles = Array.isArray(payload.speaker_titles) ? payload.speaker_titles : []
+    const speakerCount = Math.max(
+      Number(meeting.value?.speaker_cnt) || 0,
+      speakerNames.length,
+      speakerTitles.length
+    )
+    while (form.speaker_names.length < speakerCount) form.speaker_names.push('')
+    while (form.speaker_titles.length < speakerCount) form.speaker_titles.push('')
+    for (let i = 0; i < speakerCount; i += 1) {
+      const name = speakerNames[i]
+      const title = speakerTitles[i]
+      if (typeof name === 'string' && name.trim()) {
+        form.speaker_names[i] = name.trim()
+        applied += 1
+      }
+      if (typeof title === 'string' && title.trim()) {
+        form.speaker_titles[i] = title.trim()
+        applied += 1
+      }
+    }
+
+    if (applied > 0) {
+      ElMessage.success('AI 智能提取完成，已预填会议信息，请核对后生成纪要')
+    } else {
+      ElMessage.info('未提取到有效信息，请手动填写')
+    }
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('智能提取失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    extractingInfo.value = false
+  }
+}
+
+function openShareDialog() {
+  if (!canEdit.value) return
+  shareSelectedLoginids.value = []
+  shareCandidates.value = []
+  shareItems.value = []
+  Object.keys(shareCandidateCache).forEach((key) => delete shareCandidateCache[key])
+  shareDialogVisible.value = true
+  loadShareList()
+  handleShareCandidateSearch('')
+}
+
+async function loadShareList() {
+  const currentId = meetingId.value
+  shareLoading.value = true
+  try {
+    const res = await api.meeting.listShares(currentId)
+    if (currentId !== meetingId.value) return
+    shareItems.value = Array.isArray(res?.items) ? res.items : []
+  } catch (e) {
+    if (currentId === meetingId.value && !e?._mcToastShown) {
+      ElMessage.error('加载分享列表失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    if (currentId === meetingId.value) shareLoading.value = false
+  }
+}
+
+let shareCandidateSeq = 0
+
+function shareCandidateLabel(user) {
+  const loginid = user?.loginid || ''
+  const name = user?.name || loginid
+  let label = name === loginid ? loginid : `${name}（${loginid}）`
+  if (user?.department) label += ` · ${user.department}`
+  return label
+}
+
+async function handleShareCandidateSearch(keyword = '') {
+  const seq = ++shareCandidateSeq
+  shareCandidateLoading.value = true
+  try {
+    const trimmed = normalizeKeyword(keyword)
+    const res = await api.meeting.shareCandidates(trimmed ? { keyword: trimmed } : {})
+    if (seq !== shareCandidateSeq) return
+    const items = Array.isArray(res?.items) ? res.items : []
+    items.forEach((user) => {
+      if (user?.loginid) shareCandidateCache[user.loginid] = user
+    })
+    shareCandidates.value = items
+  } catch (e) {
+    if (seq === shareCandidateSeq && !e?._mcToastShown) {
+      ElMessage.error('搜索同事失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    if (seq === shareCandidateSeq) shareCandidateLoading.value = false
+  }
+}
+
+function isAlreadyShared(loginid) {
+  return shareItems.value.some((share) => share.loginid === loginid)
+}
+
+async function handleAddShares() {
+  if (!canEdit.value) return
+  const loginids = Array.from(new Set(shareSelectedLoginids.value.filter(Boolean)))
+  if (!loginids.length) {
+    ElMessage.warning('请先选择要分享的同事')
+    return
+  }
+  addingShares.value = true
+  try {
+    const res = await api.meeting.addShares(meetingId.value, loginids)
+    if (Array.isArray(res?.items)) {
+      shareItems.value = res.items
+    } else {
+      await loadShareList()
+    }
+    shareSelectedLoginids.value = []
+    ElMessage.success('已添加分享')
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('添加分享失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    addingShares.value = false
+  }
+}
+
+async function handleRemoveShare(share) {
+  if (!canEdit.value || !share?.loginid) return
+  const loginid = share.loginid
+  removingShareLoginid.value = loginid
+  try {
+    await api.meeting.removeShare(meetingId.value, loginid)
+    shareItems.value = shareItems.value.filter((item) => item.loginid !== loginid)
+    shareSelectedLoginids.value = shareSelectedLoginids.value.filter(
+      (item) => item !== loginid
+    )
+    ElMessage.success('已移除分享')
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('移除分享失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    if (removingShareLoginid.value === loginid) removingShareLoginid.value = null
+  }
+}
+
 async function handleCleanupAudio() {
+  if (!canEdit.value) return
   try {
     await ElMessageBox.confirm(
       '确定清理原始音频吗？音频将被永久删除且无法恢复，转写全文和会议纪要将完整保留。',
@@ -702,6 +1558,7 @@ function formatBytes(bytes) {
 }
 
 async function handleCancelTask() {
+  if (!canEdit.value) return
   try {
     await ElMessageBox.confirm(
       '确定取消当前正在处理的任务吗？取消后可以重新提交。',
@@ -752,6 +1609,10 @@ async function loadData() {
     const m = await api.meeting.get(currentId)
     if (currentId !== meetingId.value) return
     meeting.value = m
+    if (!canEdit.value) {
+      editingTranscript.value = false
+      editingMinutes.value = false
+    }
 
     // 无条件同步，避免路由切换后残留上一场会议的数据
     form.meeting_time = m.meeting_time || ''
@@ -823,6 +1684,7 @@ async function loadTemplates() {
 }
 
 async function handleGenerate() {
+  if (!canEdit.value) return
   if (!canGenerate.value) {
     ElMessage.warning('请填写会议时间、主题并选择模板')
     return
@@ -861,6 +1723,7 @@ async function handleGenerate() {
 }
 
 async function handleRetryTranscribe() {
+  if (!canEdit.value) return
   retrying.value = true
   try {
     // 复用已上传的音频重新入队「转写」任务（不是生成纪要）
@@ -971,6 +1834,19 @@ watch(meetingId, () => {
   audioUrl.value = ''
   audioDuration.value = 0
   resetAudioRetry()
+  activeSegmentIdx.value = -1
+  playbackRate.value = 1
+  autoFollow.value = true
+  searchKeyword.value = ''
+  searchCurrentIndex.value = 0
+  historyDrawerVisible.value = false
+  historyItems.value = []
+  Object.keys(expandedHistory).forEach((key) => delete expandedHistory[key])
+  restoringHistoryId.value = null
+  speakerDialogVisible.value = false
+  shareDialogVisible.value = false
+  shareSelectedLoginids.value = []
+  shareItems.value = []
   editingTranscript.value = false
   editingMinutes.value = false
   transcriptDraft.value = ''
@@ -1026,6 +1902,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-bottom: 8px;
   color: var(--mc-ink);
+  flex-wrap: wrap;
 }
 
 .audio-player-title {
@@ -1039,6 +1916,28 @@ onBeforeUnmount(() => {
   color: var(--mc-muted);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 100px;
+}
+
+.audio-player-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
+}
+
+.follow-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--mc-muted);
+  white-space: nowrap;
+}
+
+.speed-group {
   white-space: nowrap;
 }
 
@@ -1068,6 +1967,24 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.search-input {
+  width: 190px;
+}
+
+.search-count {
+  font-size: 12px;
+  color: var(--mc-muted);
+  font-family: 'SF Mono', 'Consolas', monospace;
+  white-space: nowrap;
 }
 
 .segment-list {
@@ -1077,8 +1994,16 @@ onBeforeUnmount(() => {
 }
 
 .segment-item {
-  padding-bottom: 12px;
+  padding: 4px 8px 12px;
   border-bottom: 1px dashed var(--mc-hairline);
+  border-left: 3px solid transparent;
+  border-radius: var(--mc-radius-sm);
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.segment-item.is-active {
+  background: rgba(37, 99, 235, 0.06);
+  border-left-color: #2563eb;
 }
 
 .segment-item:last-child {
@@ -1097,6 +2022,21 @@ onBeforeUnmount(() => {
   font-weight: 600;
   font-size: 13px;
   color: var(--mc-ink);
+}
+
+.segment-speaker-btn {
+  border: none;
+  border-bottom: 1px dashed #93c5fd;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  color: #2563eb;
+}
+
+.segment-speaker-btn:hover {
+  color: #1d4ed8;
+  border-bottom-color: #1d4ed8;
 }
 
 .segment-time {
@@ -1122,6 +2062,21 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 
+.segment-text :deep(.search-hit),
+.markdown-content :deep(.search-hit) {
+  background: #fef08a;
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+.segment-text :deep(.search-hit.is-current),
+.markdown-content :deep(.search-hit.is-current) {
+  background: #f59e0b;
+  color: #fff;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
+
 .task-progress-text {
   margin-top: 6px;
   margin-bottom: 0;
@@ -1142,6 +2097,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 16px;
+  flex-wrap: wrap;
+}
+
+.share-btn {
+  margin-left: auto;
 }
 
 .file-name {
@@ -1217,6 +2177,13 @@ onBeforeUnmount(() => {
   color: var(--mc-ink);
 }
 
+.card-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .speakers-list {
   display: flex;
   flex-direction: column;
@@ -1234,5 +2201,136 @@ onBeforeUnmount(() => {
   font-size: 13px;
   color: var(--mc-muted);
   min-width: 56px;
+}
+
+.history-drawer-body {
+  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.history-item {
+  border: 1px solid var(--mc-hairline);
+  border-radius: var(--mc-radius-sm);
+  padding: 12px;
+  background: var(--mc-paper);
+}
+
+.history-item-head {
+  margin-bottom: 8px;
+}
+
+.history-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.history-version {
+  font-family: var(--mc-font-display);
+  font-weight: 700;
+  font-size: 15px;
+  color: var(--mc-ink);
+}
+
+.history-time {
+  font-size: 12px;
+  color: var(--mc-muted);
+}
+
+.history-template {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--mc-muted);
+}
+
+.history-preview {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--mc-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--mc-paper-deep);
+  border-radius: var(--mc-radius-sm);
+  padding: 8px 10px;
+}
+
+.history-content {
+  font-size: 13px;
+  background: var(--mc-paper-deep);
+  border-radius: var(--mc-radius-sm);
+  padding: 8px 10px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.history-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.share-dialog-body {
+  min-height: 160px;
+}
+
+.share-section + .share-section {
+  margin-top: 18px;
+}
+
+.share-section-title {
+  font-family: var(--mc-font-display);
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--mc-ink);
+  margin-bottom: 8px;
+}
+
+.share-add-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.share-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--mc-hairline);
+  border-radius: var(--mc-radius-sm);
+  background: var(--mc-paper);
+}
+
+.share-item + .share-item {
+  margin-top: 8px;
+}
+
+.share-item-info {
+  min-width: 0;
+}
+
+.share-item-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--mc-ink);
+}
+
+.share-item-loginid {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--mc-muted);
+}
+
+.share-item-dept {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--mc-muted);
 }
 </style>

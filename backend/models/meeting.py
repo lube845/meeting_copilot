@@ -3,7 +3,8 @@
 """
 import enum
 from sqlalchemy import (
-    Column, Integer, BigInteger, String, DateTime, Text, Float, ForeignKey, JSON, Enum
+    Column, Integer, BigInteger, String, DateTime, Text, Float, ForeignKey, JSON,
+    Enum, UniqueConstraint,
 )
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import relationship
@@ -105,3 +106,43 @@ class TranscriptSegment(Base):
     text = Column(Text, nullable=True, comment="文本内容")
 
     meeting = relationship("Meeting", back_populates="segments")
+
+
+class MeetingMinutesHistory(Base):
+    """会议纪要历史版本（防止误覆盖，可恢复）"""
+    __tablename__ = "meeting_minutes_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    meeting_id = Column(
+        Integer, ForeignKey("meetings.id"), nullable=False, index=True
+    )
+    version_no = Column(Integer, nullable=False, comment="版本号（同一会议递增）")
+    template_key = Column(String(100), nullable=True, comment="使用的模板 key")
+    source = Column(
+        String(30), nullable=False, comment="来源：llm / manual_edit / restore"
+    )
+    content = Column(MYSQL_LONGTEXT, nullable=False, comment="纪要内容快照")
+    created_by = Column(String(64), nullable=True, comment="操作人 loginid")
+    created_at = Column(DateTime, default=get_current_time, comment="创建时间")
+
+
+class MeetingShare(Base):
+    """会议只读分享记录"""
+    __tablename__ = "meeting_shares"
+    __table_args__ = (
+        UniqueConstraint(
+            "meeting_id", "shared_with_loginid", name="uq_meeting_share"
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    meeting_id = Column(
+        Integer, ForeignKey("meetings.id"), nullable=False, index=True
+    )
+    shared_with_loginid = Column(
+        String(64), nullable=False, index=True, comment="被分享人 loginid"
+    )
+    shared_by_loginid = Column(
+        String(64), nullable=False, comment="分享操作人 loginid"
+    )
+    created_at = Column(DateTime, default=get_current_time, comment="创建时间")

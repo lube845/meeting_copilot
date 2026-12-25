@@ -33,7 +33,7 @@ from backend.core.datetime_utils import get_current_time
 from backend.models.meeting import Meeting, MeetingStatus, TranscriptSegment
 from backend.models.task_queue import TaskQueue, TaskStatus, TaskType
 from backend.services.asr_service import asr_service
-from backend.services.meeting_service import generate_minutes
+from backend.services.meeting_service import generate_minutes, snapshot_meeting_minutes
 from backend.services.oss_service import oss_service
 from backend.services.template_service import load_templates
 from backend.services.audit_service import record_action
@@ -559,6 +559,10 @@ async def _run_minutes(task_id: int) -> None:
             if m is None:
                 await _mark_failed_by_id(task_id, "会议在写入前被删除")
                 return
+            # 覆盖前先快照旧纪要（保留最近 10 个历史版本）
+            await snapshot_meeting_minutes(
+                session, m, "llm", None, new_content=minutes
+            )
             m.meeting_minutes = minutes
             if m.status in (MeetingStatus.TRANSCRIBED, MeetingStatus.FAILED):
                 m.status = MeetingStatus.READY

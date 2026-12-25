@@ -19,7 +19,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.models.meeting import Meeting
+from backend.models.meeting import Meeting, MeetingShare
 
 
 def is_admin(user_info: dict | None) -> bool:
@@ -46,21 +46,56 @@ def owner_scope(user_info: dict | None, column=Meeting.owner_loginid):
     return column == current_loginid(user_info)
 
 
+async def is_meeting_shared(
+    db: AsyncSession, meeting_id: int, loginid: str
+) -> bool:
+    """该会议是否已只读分享给指定用户"""
+    if not loginid:
+        return False
+    stmt = (
+        select(MeetingShare.id)
+        .where(
+            MeetingShare.meeting_id == meeting_id,
+            MeetingShare.shared_with_loginid == loginid,
+        )
+        .limit(1)
+    )
+    row = (await db.execute(stmt)).scalar_one_or_none()
+    return row is not None
+
+
 async def load_visible_meeting(
     db: AsyncSession,
     meeting_id: int,
     user_info: dict,
     options: Optional[list] = None,
+    allow_shared: bool = False,
 ) -> Meeting:
-    """取会议并校验可见性；不可见或不存在都返回 404"""
+    """取会议并校验可见性；不可见或不存在都返回 404
+
+    - 管理员 / 归属人：可读写（is_shared=False, can_edit=True）
+    - 只读被分享人：仅当 allow_shared=True 时可见（is_shared=True, can_edit=False）
+    - 其他用户：404
+    """
     stmt = select(Meeting).where(Meeting.id == meeting_id)
-    cond = owner_scope(user_info)
-    if cond is not None:
-        stmt = stmt.where(cond)
     if options:
         stmt = stmt.options(*options)
 
     m = (await db.execute(stmt)).scalar_one_or_none()
     if m is None:
         raise HTTPException(status_code=404, detail="会议不存在")
-    return m
+
+    admin = is_admin(user_info)
+    loginid = current_loginid(user_info)
+    is_owner = bool(loginid) and m.owner_loginid == loginid
+    if admin or is_owner:
+        m._is_shared = False
+        m._can_edit = True
+        return m
+
+    if allow_shared and await is_meeting_shared(db, meeting_id, loginid):
+        m._is_shared = True
+        m._can_edit = False
+        return m
+
+    raise HTTPException(status_code=404, detail="会议不存在")

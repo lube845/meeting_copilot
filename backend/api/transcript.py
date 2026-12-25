@@ -22,7 +22,11 @@ async def get_transcript(
 ):
     # 会议不可见（不存在或非本人创建）统一 404
     m = await load_visible_meeting(
-        db, meeting_id, user_info, options=[selectinload(Meeting.segments)]
+        db,
+        meeting_id,
+        user_info,
+        options=[selectinload(Meeting.segments)],
+        allow_shared=True,
     )
 
     segments = [

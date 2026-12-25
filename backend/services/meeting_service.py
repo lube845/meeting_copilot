@@ -10,8 +10,10 @@ import re
 from typing import Optional
 
 from loguru import logger
+from sqlalchemy import delete, func, select
 
 from backend.core.config import settings
+from backend.models.meeting import MeetingMinutesHistory
 from backend.services.llm_service import llm_service
 from backend.services.config_service import config_service, DEFAULT_PROMPTS
 
@@ -124,6 +126,137 @@ async def generate_minutes(
 
     logger.info(f"会议纪要生成完成: length={len(content)}")
     return content
+
+
+# ---------- AI 智能提取会议信息 ----------
+
+EXTRACT_INFO_SYSTEM_PROMPT = (
+    "你是一位专业的会议助理。请根据会议转写内容提取结构化会议信息，"
+    "严格只返回 JSON 对象，不要输出 Markdown 代码块或额外解释。"
+)
+
+
+def _truncate_transcript(transcript: str, max_len: int = 8000) -> str:
+    """超长转写头尾截断：前 6000 + 后 2000，避免超出模型上下文"""
+    if len(transcript) <= max_len:
+        return transcript
+    return transcript[:6000] + transcript[-2000:]
+
+
+def _normalize_speaker_list(value, count: int) -> list[str]:
+    """把 LLM 返回的说话人列表规整为长度等于 speaker_cnt 的字符串列表"""
+    if isinstance(value, list):
+        items = [
+            "" if v is None else str(v).strip()
+            for v in value
+        ]
+    elif isinstance(value, str) and value.strip():
+        items = [value.strip()]
+    else:
+        items = []
+    items = items[:count]
+    if len(items) < count:
+        items.extend([""] * (count - len(items)))
+    return items
+
+
+async def extract_meeting_info(transcript: str, speaker_cnt: int = 0) -> dict:
+    """从会议转写中提取预填字段（不落库）"""
+    text = _truncate_transcript(transcript or "")
+    prompt = (
+        "请从以下会议转写内容中提取会议主题、会议议题、会议地址和参会人员信息。\n"
+        "要求：\n"
+        "1. 只返回一个 JSON 对象；\n"
+        "2. 字段为 meeting_topic、meeting_agenda、meeting_address、"
+        "speaker_names、speaker_titles；\n"
+        "3. speaker_names 和 speaker_titles 为字符串数组，按发言顺序给出；\n"
+        "4. 无法确定的信息返回空字符串或空数组。\n\n"
+        f"会议转写：\n{text}"
+    )
+    data = await llm_service.call_json(
+        prompt=prompt,
+        system_message=EXTRACT_INFO_SYSTEM_PROMPT,
+        max_tokens=2000,
+        temperature=0.1,
+    )
+    if not isinstance(data, dict):
+        data = {}
+
+    def _as_text(key: str) -> str:
+        v = data.get(key)
+        return "" if v is None else str(v).strip()
+
+    count = max(0, int(speaker_cnt or 0))
+    return {
+        "meeting_topic": _as_text("meeting_topic"),
+        "meeting_agenda": _as_text("meeting_agenda"),
+        "meeting_address": _as_text("meeting_address"),
+        "speaker_names": _normalize_speaker_list(data.get("speaker_names"), count),
+        "speaker_titles": _normalize_speaker_list(data.get("speaker_titles"), count),
+    }
+
+
+# ---------- 纪要历史版本 ----------
+
+MINUTES_HISTORY_LIMIT = 10
+
+
+async def snapshot_meeting_minutes(
+    db,
+    meeting,
+    source: str,
+    created_by: Optional[str] = None,
+    new_content: Optional[str] = None,
+):
+    """把会议当前纪要快照写入历史表（覆盖前调用）
+
+    规则：
+    - 当前纪要为空时不快照
+    - 传入 new_content 且与当前内容相同则不重复快照
+    - version_no 按会议递增；同一会议仅保留最近 10 个版本
+    """
+    old_content = meeting.meeting_minutes
+    if not old_content:
+        return None
+    if new_content is not None and old_content == new_content:
+        return None
+
+    max_version = (
+        await db.execute(
+            select(func.max(MeetingMinutesHistory.version_no)).where(
+                MeetingMinutesHistory.meeting_id == meeting.id
+            )
+        )
+    ).scalar() or 0
+    history = MeetingMinutesHistory(
+        meeting_id=meeting.id,
+        version_no=int(max_version) + 1,
+        template_key=meeting.template_key,
+        source=source,
+        content=old_content,
+        created_by=created_by,
+    )
+    db.add(history)
+    await db.flush()
+
+    stale_ids = (
+        await db.execute(
+            select(MeetingMinutesHistory.id)
+            .where(MeetingMinutesHistory.meeting_id == meeting.id)
+            .order_by(
+                MeetingMinutesHistory.version_no.desc(),
+                MeetingMinutesHistory.id.desc(),
+            )
+            .offset(MINUTES_HISTORY_LIMIT)
+        )
+    ).scalars().all()
+    if stale_ids:
+        await db.execute(
+            delete(MeetingMinutesHistory).where(
+                MeetingMinutesHistory.id.in_(list(stale_ids))
+            )
+        )
+    return history
 
 
 async def test_llm_connection(

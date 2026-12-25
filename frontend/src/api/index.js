@@ -90,6 +90,13 @@ export default {
     updateMinutes: (id, meeting_minutes) => request.put(`/meetings/${id}/minutes`, { meeting_minutes }),
     cancelTask: (id) => request.post(`/meetings/${id}/task/cancel`),
     exportDocx: (id) => request.get(`/meetings/${id}/export-docx`, { responseType: 'blob' }),
+    extractInfo: (id) => request.post(`/meetings/${id}/extract-info`),
+    minutesHistory: (id) => request.get(`/meetings/${id}/minutes/history`),
+    restoreMinutes: (id, historyId) => request.post(`/meetings/${id}/minutes/history/${historyId}/restore`),
+    shareCandidates: (params) => request.get('/meetings/share-candidates', { params }),
+    listShares: (id) => request.get(`/meetings/${id}/shares`),
+    addShares: (id, loginids) => request.post(`/meetings/${id}/shares`, { loginids }),
+    removeShare: (id, loginid) => request.delete(`/meetings/${id}/shares/${encodeURIComponent(loginid)}`),
   },
 
   users: {

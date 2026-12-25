@@ -83,7 +83,22 @@
       <!-- 表格 -->
       <el-table :data="list" stripe v-loading="loading" style="margin-top: 16px;">
         <el-table-column prop="id" label="ID" width="60" />
-        <el-table-column prop="file_name" label="文件名" show-overflow-tooltip min-width="180" />
+        <el-table-column label="文件名" show-overflow-tooltip min-width="200">
+          <template #default="{ row }">
+            <span class="file-name-cell">
+              <span>{{ row.file_name }}</span>
+              <el-tag
+                v-if="row.is_shared"
+                size="small"
+                type="info"
+                effect="light"
+                class="shared-tag"
+              >
+                共享
+              </el-tag>
+            </span>
+          </template>
+        </el-table-column>
         <el-table-column v-if="isAdmin" prop="owner_loginid" label="归属人" width="130" show-overflow-tooltip />
         <el-table-column label="会议主题" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">
@@ -116,7 +131,11 @@
             >
               下载 Word
             </el-button>
-            <el-popconfirm title="确定删除该会议？" @confirm="handleDelete(row)">
+            <el-popconfirm
+              v-if="row.can_edit !== false"
+              title="确定删除该会议？"
+              @confirm="handleDelete(row)"
+            >
               <template #reference>
                 <el-button size="small" link type="danger">删除</el-button>
               </template>
@@ -380,5 +399,16 @@ onMounted(async () => {
   margin-top: 20px;
   display: flex;
   justify-content: flex-end;
+}
+
+.file-name-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.shared-tag {
+  flex: none;
 }
 </style>

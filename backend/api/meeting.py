@@ -24,27 +24,40 @@ from backend.core.datetime_utils import get_current_time
 from backend.core.access import (
     current_loginid,
     is_admin,
+    is_meeting_shared,
     load_visible_meeting,
     owner_scope,
 )
 from backend.core.filename_utils import build_content_disposition, sanitize_filename
-from backend.models.meeting import Meeting, MeetingStatus, TranscriptSegment
+from backend.models.meeting import (
+    Meeting,
+    MeetingMinutesHistory,
+    MeetingShare,
+    MeetingStatus,
+    TranscriptSegment,
+)
 from backend.models.task_queue import TaskQueue, TaskStatus, TaskType
 from backend.models.user import User
 from backend.schemas.meeting import (
     MAX_UPLOAD_BYTES,
+    MeetingExtractInfoResponse,
     MeetingInitUploadRequest,
     MeetingInitUploadResponse,
     MeetingListResponse,
     MeetingMinutesRequest,
     MeetingMinutesUpdateRequest,
     MeetingResponse,
+    MeetingShareRequest,
     MeetingTranscriptResponse,
     MeetingTranscriptUpdateRequest,
     TranscriptSegmentItem,
 )
 from backend.services import task_queue_service
 from backend.services.audit_service import record_action
+from backend.services.meeting_service import (
+    extract_meeting_info as extract_meeting_info_service,
+    snapshot_meeting_minutes,
+)
 from backend.services.oss_service import oss_service
 from backend.services.template_service import load_templates, get_template_keys
 from backend.api.auth import get_current_user
@@ -206,6 +219,8 @@ def _meeting_to_response(m: Meeting) -> MeetingResponse:
         meeting_minutes=m.meeting_minutes,
         owner_loginid=m.owner_loginid,
         has_audio=bool(m.oss_object_key),
+        is_shared=bool(getattr(m, "_is_shared", False)),
+        can_edit=bool(getattr(m, "_can_edit", True)),
     )
 
 
@@ -246,6 +261,41 @@ def _replace_speaker_names(content: str, speaker_names: list, speaker_titles: li
             full = name if not title else f"{name}({title})"
             content = re.sub(rf"说话人{i}(?!\d)", full, content)
     return content
+
+
+def _serialize_minutes_history(h: MeetingMinutesHistory) -> dict:
+    content = h.content or ""
+    return {
+        "id": h.id,
+        "version_no": h.version_no,
+        "template_key": h.template_key,
+        "source": h.source,
+        "created_by": h.created_by,
+        "created_at": h.created_at.isoformat() if h.created_at else None,
+        "preview": content[:100],
+        "content": content,
+    }
+
+
+async def _serialize_meeting_shares(db, meeting_id: int) -> list[dict]:
+    rows = (await db.execute(
+        select(MeetingShare, User.name, User.department)
+        .outerjoin(User, User.loginid == MeetingShare.shared_with_loginid)
+        .where(MeetingShare.meeting_id == meeting_id)
+        .order_by(MeetingShare.created_at.asc(), MeetingShare.id.asc())
+    )).all()
+    items = []
+    for share, name, department in rows:
+        items.append({
+            "loginid": share.shared_with_loginid,
+            "name": name or share.shared_with_loginid,
+            "department": department or "",
+            "shared_by_loginid": share.shared_by_loginid,
+            "created_at": (
+                share.created_at.isoformat() if share.created_at else None
+            ),
+        })
+    return items
 
 
 # ---------- 路由 ----------
@@ -451,11 +501,19 @@ async def list_meetings(
     stmt = select(Meeting)
     count_stmt = select(func.count(Meeting.id))
 
-    # 归属过滤：管理员不加限制，普通用户限定 owner_loginid == 自己
-    scope = owner_scope(user_info)
-    if scope is not None:
-        stmt = stmt.where(scope)
-        count_stmt = count_stmt.where(scope)
+    # 归属过滤：管理员不加限制，普通用户可见「自己创建的 + 被只读分享给我的」
+    loginid = current_loginid(user_info)
+    admin = is_admin(user_info)
+    if not admin:
+        shared_meeting_ids = select(MeetingShare.meeting_id).where(
+            MeetingShare.shared_with_loginid == loginid
+        )
+        visible_cond = or_(
+            Meeting.owner_loginid == loginid,
+            Meeting.id.in_(shared_meeting_ids),
+        )
+        stmt = stmt.where(visible_cond)
+        count_stmt = count_stmt.where(visible_cond)
 
     # 管理员可按归属账号筛选（普通用户传了也无效，避免越权查询）
     if owner and is_admin(user_info):
@@ -500,8 +558,30 @@ async def list_meetings(
     total = (await db.execute(count_stmt)).scalar() or 0
     items = (await db.execute(stmt)).scalars().all()
 
+    shared_ids: set[int] = set()
+    if not admin and items:
+        item_ids = [m.id for m in items]
+        rows = (await db.execute(
+            select(MeetingShare.meeting_id).where(
+                MeetingShare.shared_with_loginid == loginid,
+                MeetingShare.meeting_id.in_(item_ids),
+            )
+        )).scalars().all()
+        shared_ids = set(rows) & set(item_ids)
+
+    responses = []
+    for m in items:
+        if admin:
+            m._is_shared = False
+            m._can_edit = True
+        else:
+            is_shared = m.id in shared_ids and m.owner_loginid != loginid
+            m._is_shared = is_shared
+            m._can_edit = not is_shared
+        responses.append(_meeting_to_response(m))
+
     return MeetingListResponse(
-        items=[_meeting_to_response(m) for m in items],
+        items=responses,
         total=total,
         page=page,
         page_size=page_size,
@@ -605,14 +685,255 @@ async def get_meeting_stats(
     }
 
 
+@router.get("/share-candidates")
+async def list_share_candidates(
+    keyword: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """分享弹窗候选人：启用的同事（不含自己），仅返回最小必要字段"""
+    loginid = current_loginid(user_info)
+    stmt = select(User.loginid, User.name, User.department).where(
+        User.is_active == True,  # noqa: E712
+        User.loginid != loginid,
+    )
+    if keyword:
+        like = f"%{_escape_like(keyword)}%"
+        stmt = stmt.where(or_(
+            User.loginid.like(like, escape="\\"),
+            User.name.like(like, escape="\\"),
+            User.department.like(like, escape="\\"),
+        ))
+    stmt = stmt.order_by(User.loginid.asc()).limit(50)
+    rows = (await db.execute(stmt)).all()
+    return {
+        "success": True,
+        "items": [
+            {
+                "loginid": row[0],
+                "name": row[1] or "",
+                "department": row[2] or "",
+            }
+            for row in rows
+        ],
+    }
+
+
 @router.get("/{meeting_id}", response_model=MeetingResponse)
 async def get_meeting(
     meeting_id: int,
     db: AsyncSession = Depends(get_db),
     user_info: dict = Depends(get_current_user),
 ):
-    m = await load_visible_meeting(db, meeting_id, user_info)
+    m = await load_visible_meeting(
+        db, meeting_id, user_info, allow_shared=True
+    )
     return _meeting_to_response(m)
+
+
+@router.post("/{meeting_id}/extract-info", response_model=MeetingExtractInfoResponse)
+async def extract_meeting_info(
+    meeting_id: int,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """AI 从转写中提取会议信息（仅返回预填结果，不直接落库）"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    if not (m.transcript_markdown or "").strip():
+        raise HTTPException(status_code=400, detail="转写尚未完成，无法提取会议信息")
+    try:
+        result = await extract_meeting_info_service(
+            m.transcript_markdown, m.speaker_cnt or 0
+        )
+    except Exception as e:
+        logger.error(f"提取会议信息失败 meeting={meeting_id}: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=_internal_error_detail("提取会议信息失败", e),
+        )
+    await record_action(
+        actor=user_info, action="meeting.extract_info",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"speaker_cnt": m.speaker_cnt or 0},
+    )
+    return result
+
+
+@router.get("/{meeting_id}/minutes/history")
+async def list_minutes_history(
+    meeting_id: int,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """纪要历史版本列表（归属人、管理员、只读被分享人均可读）"""
+    await load_visible_meeting(
+        db, meeting_id, user_info, allow_shared=True
+    )
+    rows = (await db.execute(
+        select(MeetingMinutesHistory)
+        .where(MeetingMinutesHistory.meeting_id == meeting_id)
+        .order_by(
+            MeetingMinutesHistory.version_no.desc(),
+            MeetingMinutesHistory.id.desc(),
+        )
+    )).scalars().all()
+    return {
+        "success": True,
+        "items": [_serialize_minutes_history(h) for h in rows],
+    }
+
+
+@router.post(
+    "/{meeting_id}/minutes/history/{history_id}/restore",
+    response_model=MeetingResponse,
+)
+async def restore_minutes_version(
+    meeting_id: int,
+    history_id: int,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """恢复指定历史版本：先快照当前内容，再写回目标版本"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    history = (await db.execute(
+        select(MeetingMinutesHistory).where(
+            MeetingMinutesHistory.id == history_id,
+            MeetingMinutesHistory.meeting_id == meeting_id,
+        )
+    )).scalar_one_or_none()
+    if history is None:
+        raise HTTPException(status_code=404, detail="历史版本不存在")
+
+    await snapshot_meeting_minutes(
+        db,
+        m,
+        "restore",
+        current_loginid(user_info),
+        new_content=history.content,
+    )
+    m.meeting_minutes = history.content
+    if (history.content or "").strip() and m.status == MeetingStatus.TRANSCRIBED:
+        m.status = MeetingStatus.READY
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.restore_minutes",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"history_id": history_id, "version_no": history.version_no},
+    )
+    return _meeting_to_response(m)
+
+
+@router.get("/{meeting_id}/shares")
+async def get_meeting_shares(
+    meeting_id: int,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """获取会议当前分享名单（仅归属人/管理员）"""
+    await load_visible_meeting(db, meeting_id, user_info)
+    items = await _serialize_meeting_shares(db, meeting_id)
+    return {"success": True, "items": items}
+
+
+@router.post("/{meeting_id}/shares")
+async def add_meeting_shares(
+    meeting_id: int,
+    body: MeetingShareRequest,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """批量分享会议给同事（只读），幂等；跳过归属人自身"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    owner_loginid = m.owner_loginid
+
+    requested: list[str] = []
+    seen: set[str] = set()
+    for raw in body.loginids or []:
+        lid = (raw or "").strip()
+        if not lid or lid in seen:
+            continue
+        seen.add(lid)
+        if lid == owner_loginid:
+            continue
+        requested.append(lid)
+
+    added: list[str] = []
+    if requested:
+        valid_rows = (await db.execute(
+            select(User.loginid).where(
+                User.loginid.in_(requested),
+                User.is_active == True,  # noqa: E712
+            )
+        )).scalars().all()
+        valid = set(valid_rows)
+        invalid = [lid for lid in requested if lid not in valid]
+        if invalid:
+            raise HTTPException(
+                status_code=400,
+                detail=f"用户不存在或已被禁用: {invalid[0]}",
+            )
+
+        existing_rows = (await db.execute(
+            select(MeetingShare.shared_with_loginid).where(
+                MeetingShare.meeting_id == meeting_id,
+                MeetingShare.shared_with_loginid.in_(requested),
+            )
+        )).scalars().all()
+        existing = set(existing_rows)
+        for lid in requested:
+            if lid in existing:
+                continue
+            db.add(MeetingShare(
+                meeting_id=meeting_id,
+                shared_with_loginid=lid,
+                shared_by_loginid=current_loginid(user_info),
+            ))
+            added.append(lid)
+
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.share",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"loginids": requested, "added": added},
+    )
+    items = await _serialize_meeting_shares(db, meeting_id)
+    return {"success": True, "items": items}
+
+
+@router.delete("/{meeting_id}/shares/{loginid}")
+async def remove_meeting_share(
+    meeting_id: int,
+    loginid: str,
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    user_info: dict = Depends(get_current_user),
+):
+    """移除会议分享（仅归属人/管理员）"""
+    m = await load_visible_meeting(db, meeting_id, user_info)
+    await db.execute(
+        delete(MeetingShare).where(
+            MeetingShare.meeting_id == meeting_id,
+            MeetingShare.shared_with_loginid == loginid,
+        )
+    )
+    await db.commit()
+    await record_action(
+        actor=user_info, action="meeting.unshare",
+        target_type="meeting", target_id=str(meeting_id),
+        target_label=m.file_name,
+        request=request,
+        detail={"loginid": loginid},
+    )
+    return {"success": True}
 
 
 @router.put("/{meeting_id}/transcript", response_model=MeetingResponse)
@@ -647,6 +968,13 @@ async def update_minutes(
 ):
     """在线编辑并保存会议纪要（非空且原为已转写时推进为已完成）"""
     m = await load_visible_meeting(db, meeting_id, user_info)
+    await snapshot_meeting_minutes(
+        db,
+        m,
+        "manual_edit",
+        current_loginid(user_info),
+        new_content=body.meeting_minutes,
+    )
     m.meeting_minutes = body.meeting_minutes
     if (body.meeting_minutes or "").strip() and m.status == MeetingStatus.TRANSCRIBED:
         m.status = MeetingStatus.READY
@@ -731,8 +1059,17 @@ async def delete_meeting(
     file_name = m.file_name
     oss_key = m.oss_object_key
 
-    # 先删依赖行：task_queues.meeting_id 是 NO ACTION 外键，不先删会 1451。
-    # 任务行与会议行在同一事务里删除，避免“任务还在、会议没了”。
+    # 先删依赖行：task_queues / meeting_minutes_history / meeting_shares
+    # 的 meeting_id 都是外键，不先删会触发 MySQL 1451。
+    # 依赖行与会议行在同一事务里删除，避免“依赖还在、会议没了”。
+    await db.execute(
+        delete(MeetingMinutesHistory).where(
+            MeetingMinutesHistory.meeting_id == meeting_id
+        )
+    )
+    await db.execute(
+        delete(MeetingShare).where(MeetingShare.meeting_id == meeting_id)
+    )
     await db.execute(delete(TaskQueue).where(TaskQueue.meeting_id == meeting_id))
     await db.delete(m)
     await db.commit()
@@ -883,7 +1220,9 @@ async def get_latest_task(
 ):
     """获取会议最新一条任务的进度（前端轮询用，2s 一次）"""
     # 先校验会议可见性，避免通过任务接口探测他人会议
-    await load_visible_meeting(db, meeting_id, user_info)
+    await load_visible_meeting(
+        db, meeting_id, user_info, allow_shared=True
+    )
 
     task = await task_queue_service.get_latest_for_meeting(db, meeting_id)
     if not task:
@@ -958,7 +1297,9 @@ async def get_play_url(
     user_info: dict = Depends(get_current_user),
 ):
     """签发短效播放票据并返回前端可达的音频代理 URL"""
-    m = await load_visible_meeting(db, meeting_id, user_info)
+    m = await load_visible_meeting(
+        db, meeting_id, user_info, allow_shared=True
+    )
     if not m.oss_object_key:
         raise HTTPException(status_code=400, detail="音频尚未上传")
     ticket = _issue_audio_ticket(
@@ -990,6 +1331,16 @@ async def stream_meeting_audio(
     m = await db.get(Meeting, meeting_id)
     if m is None:
         raise HTTPException(status_code=404, detail="会议不存在")
+
+    # 票据签发后分享可能被撤销：实时复核归属/管理员/只读分享关系
+    ticket_loginid = ticket_payload.get("loginid") or ""
+    if hasattr(m, "owner_loginid"):
+        is_owner = bool(ticket_loginid) and m.owner_loginid == ticket_loginid
+        is_admin_user = bool(getattr(user_row, "is_admin", False))
+        if not is_owner and not is_admin_user:
+            if not await is_meeting_shared(db, meeting_id, ticket_loginid):
+                raise HTTPException(status_code=403, detail="无权访问该会议音频")
+
     object_key = m.oss_object_key
     if not object_key:
         raise HTTPException(status_code=400, detail="音频尚未上传")
@@ -1048,7 +1399,9 @@ async def export_docx(
     user_info: dict = Depends(get_current_user),
 ):
     """导出包含会议纪要 + 转写全文的 Word 文档（pypandoc）"""
-    m = await load_visible_meeting(db, meeting_id, user_info)
+    m = await load_visible_meeting(
+        db, meeting_id, user_info, allow_shared=True
+    )
     if not m.meeting_minutes:
         raise HTTPException(status_code=400, detail="尚未生成会议纪要，无法导出")
 

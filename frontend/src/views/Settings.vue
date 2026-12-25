@@ -123,6 +123,93 @@
       </el-form>
     </el-card>
 
+    <!-- Prompt 提示词配置 -->
+    <el-card class="settings-card" v-loading="promptsLoading">
+      <template #header>
+        <div class="card-header">
+          <span class="card-title">
+            <el-icon><FileText /></el-icon>
+            Prompt 提示词配置
+          </span>
+          <el-tag size="small" type="info">在线查看 / 修改 / 恢复默认</el-tag>
+        </div>
+      </template>
+
+      <el-tabs v-model="activePromptKey">
+        <el-tab-pane
+          v-for="p in prompts"
+          :key="p.key"
+          :label="p.label"
+          :name="p.key"
+        >
+          <div v-if="promptForms[p.key]" class="prompt-pane">
+            <div class="prompt-meta">
+              <el-tag :type="p.is_custom ? 'warning' : 'success'" size="small">
+                {{ p.is_custom ? '已自定义' : '默认' }}
+              </el-tag>
+              <span class="prompt-desc">{{ p.description }}</span>
+            </div>
+
+            <div class="placeholder-row">
+              <span class="placeholder-label">可用占位符：</span>
+              <el-tag
+                v-for="ph in p.placeholders"
+                :key="ph"
+                size="small"
+                class="placeholder-tag"
+                :title="`点击插入到 User Prompt 末尾：${ph}`"
+                @click="insertPlaceholder(p.key, ph)"
+              >
+                {{ ph }}
+              </el-tag>
+              <span class="form-tip">点击标签插入到 User Prompt 末尾</span>
+            </div>
+
+            <div class="prompt-field">
+              <div class="field-label">System Prompt</div>
+              <el-input
+                v-model="promptForms[p.key].system_prompt"
+                type="textarea"
+                :rows="6"
+                placeholder="系统提示词"
+              />
+            </div>
+
+            <div class="prompt-field">
+              <div class="field-label">User Prompt</div>
+              <el-input
+                v-model="promptForms[p.key].user_prompt"
+                type="textarea"
+                :rows="14"
+                class="prompt-textarea"
+                placeholder="用户提示词"
+              />
+            </div>
+
+            <div class="prompt-actions">
+              <el-button
+                type="primary"
+                :loading="savingPromptKey === p.key"
+                @click="handleSavePrompt(p)"
+              >
+                <el-icon><Save /></el-icon>
+                保存 Prompt
+              </el-button>
+              <el-button
+                type="danger"
+                plain
+                :loading="resettingPromptKey === p.key"
+                @click="handleResetPrompt(p)"
+              >
+                <el-icon><RotateCcw /></el-icon>
+                恢复默认
+              </el-button>
+            </div>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+    </el-card>
+
     <!-- 存储与磁盘治理（仅管理员） -->
     <el-card v-if="isAdmin" class="settings-card" v-loading="storageLoading">
       <template #header>
@@ -216,7 +303,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Bot, Mic, Save, Plug, HardDrive, Trash2, Eye } from 'lucide-vue-next'
+import { Bot, Mic, Save, Plug, HardDrive, Trash2, Eye, FileText, RotateCcw } from 'lucide-vue-next'
 import api from '@/api'
 import { getUserInfo } from '@/utils/auth'
 
@@ -246,6 +333,13 @@ const llmTestResult = ref(null)
 const savingAsr = ref(false)
 const testingAsr = ref(false)
 const asrTestResult = ref(null)
+
+const promptsLoading = ref(false)
+const prompts = ref([])
+const activePromptKey = ref('prompt_meeting_minutes')
+const promptForms = reactive({})
+const savingPromptKey = ref('')
+const resettingPromptKey = ref('')
 
 const storageLoading = ref(false)
 const previewingStorage = ref(false)
@@ -353,10 +447,12 @@ async function handleExecuteCleanup() {
 
 async function loadData() {
   loading.value = true
+  promptsLoading.value = true
   try {
-    const [llm, asr] = await Promise.all([
+    const [llm, asr, promptRes] = await Promise.all([
       api.settings.getLlm(),
       api.settings.getAsr(),
+      api.settings.getPrompts(),
     ])
     Object.assign(llmForm, {
       api_endpoint: llm.api_endpoint || '',
@@ -371,10 +467,100 @@ async function loadData() {
       api_url: asr.api_url || '',
       api_key: asr.api_key || '',
     })
+    syncPrompts(promptRes?.prompts || [])
   } catch (e) {
     console.error('加载配置失败', e)
   } finally {
     loading.value = false
+    promptsLoading.value = false
+  }
+}
+
+function syncPrompts(list) {
+  prompts.value = (list || []).map(item => ({ ...item }))
+  for (const item of prompts.value) {
+    promptForms[item.key] = {
+      system_prompt: item.system_prompt || '',
+      user_prompt: item.user_prompt || '',
+    }
+  }
+  if (prompts.value.length && !prompts.value.some(p => p.key === activePromptKey.value)) {
+    activePromptKey.value = prompts.value[0].key
+  }
+}
+
+function applyPromptUpdate(item) {
+  const idx = prompts.value.findIndex(p => p.key === item.key)
+  if (idx >= 0) {
+    prompts.value[idx] = { ...item }
+  } else {
+    prompts.value.push({ ...item })
+  }
+  promptForms[item.key] = {
+    system_prompt: item.system_prompt || '',
+    user_prompt: item.user_prompt || '',
+  }
+}
+
+function insertPlaceholder(key, placeholder) {
+  const form = promptForms[key]
+  if (!form) return
+  const current = form.user_prompt || ''
+  if (!current.includes(placeholder)) {
+    form.user_prompt = current ? `${current}\n${placeholder}` : placeholder
+  }
+  ElMessage.success(`已插入 ${placeholder}`)
+}
+
+async function handleSavePrompt(prompt) {
+  const form = promptForms[prompt.key]
+  if (!form) return
+  if (!(form.user_prompt || '').trim()) {
+    ElMessage.warning('User Prompt 不能为空')
+    return
+  }
+  savingPromptKey.value = prompt.key
+  try {
+    const updated = await api.settings.updatePrompt(prompt.key, {
+      system_prompt: form.system_prompt,
+      user_prompt: form.user_prompt,
+    })
+    applyPromptUpdate(updated)
+    ElMessage.success('Prompt 已保存')
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('保存失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    savingPromptKey.value = ''
+  }
+}
+
+async function handleResetPrompt(prompt) {
+  try {
+    await ElMessageBox.confirm(
+      `确定将「${prompt.label}」恢复为默认 Prompt 吗？当前自定义内容将被清除。`,
+      '恢复默认 Prompt',
+      {
+        type: 'warning',
+        confirmButtonText: '恢复默认',
+        cancelButtonText: '取消',
+      }
+    )
+  } catch {
+    return
+  }
+  resettingPromptKey.value = prompt.key
+  try {
+    const updated = await api.settings.resetPrompt(prompt.key)
+    applyPromptUpdate(updated)
+    ElMessage.success('已恢复默认 Prompt')
+  } catch (e) {
+    if (!e?._mcToastShown) {
+      ElMessage.error('恢复默认失败：' + (e?.response?.data?.detail || e.message))
+    }
+  } finally {
+    resettingPromptKey.value = ''
   }
 }
 
@@ -483,6 +669,64 @@ onMounted(() => {
   margin-left: 12px;
   font-size: 12px;
   color: var(--mc-muted);
+}
+
+.prompt-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.prompt-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.prompt-desc {
+  font-size: 13px;
+  color: var(--mc-ink-soft);
+}
+
+.placeholder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.placeholder-label {
+  font-size: 13px;
+  color: var(--mc-ink-soft);
+}
+
+.placeholder-tag {
+  cursor: pointer;
+  user-select: none;
+}
+
+.prompt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mc-ink-soft);
+}
+
+:deep(.prompt-textarea .el-textarea__inner) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.prompt-actions {
+  display: flex;
+  gap: 10px;
 }
 
 .storage-summary {

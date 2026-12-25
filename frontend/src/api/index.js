@@ -137,7 +137,11 @@ export default {
     updateAsr: (data) => request.put('/settings/asr', data),
     testAsr: (data) => request.post('/settings/asr/test', data, { silent: true }),
 
-    getTemplates: () => request.get('/settings/templates')
+    getTemplates: () => request.get('/settings/templates'),
+
+    getPrompts: () => request.get('/settings/prompts'),
+    updatePrompt: (key, data) => request.put(`/settings/prompts/${encodeURIComponent(key)}`, data),
+    resetPrompt: (key) => request.post(`/settings/prompts/${encodeURIComponent(key)}/reset`),
   },
 
   templates: {

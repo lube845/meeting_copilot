@@ -22,6 +22,24 @@ from backend.services.config_service import config_service, DEFAULT_PROMPTS
 PLACEHOLDER_KEYS = ["会议时间", "会议主题", "会议议题", "会议地址", "参会人员"]
 PLACEHOLDER_RE = re.compile(r"\{\{(" + "|".join(PLACEHOLDER_KEYS) + r")\}\}")
 
+# 仅匹配合法的单花括号变量名（不匹配 JSON 花括号、双花括号）
+PROMPT_VAR_RE = re.compile(r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*)\}(?!\})")
+
+
+def render_prompt_template(template: str, variables: dict[str, str]) -> str:
+    """安全渲染 Prompt 模板：只替换白名单变量，避免 str.format() 因 JSON 花括号崩溃"""
+    if not template:
+        return ""
+
+    def _replace(match: re.Match) -> str:
+        key = match.group(1)
+        if key in variables:
+            value = variables[key]
+            return "" if value is None else str(value)
+        return match.group(0)
+
+    return PROMPT_VAR_RE.sub(_replace, template)
+
 
 def fill_template_placeholders(template: str, values: dict) -> str:
     """把模板里的 {{key}} 占位符替换为实际值，缺失值用「未填写」"""
@@ -49,14 +67,17 @@ async def build_minutes_prompt(
     system_message = tmpl["system_prompt"]
 
     # 已填好的模板作为 user prompt 的核心
-    user_prompt = tmpl["user_prompt"].format(
-        meeting_time=meeting_time or "未填写",
-        meeting_topic=meeting_topic or "未填写",
-        meeting_agenda=meeting_agenda or "无",
-        meeting_address=meeting_address or "未填写",
-        speaker_map=speaker_map or "无",
-        filled_template=filled_template,
-        transcript=transcript or "无",
+    user_prompt = render_prompt_template(
+        tmpl["user_prompt"],
+        {
+            "meeting_time": meeting_time or "未填写",
+            "meeting_topic": meeting_topic or "未填写",
+            "meeting_agenda": meeting_agenda or "无",
+            "meeting_address": meeting_address or "未填写",
+            "speaker_map": speaker_map or "无",
+            "filled_template": filled_template,
+            "transcript": transcript or "无",
+        },
     )
     return system_message, user_prompt
 
@@ -163,19 +184,16 @@ def _normalize_speaker_list(value, count: int) -> list[str]:
 async def extract_meeting_info(transcript: str, speaker_cnt: int = 0) -> dict:
     """从会议转写中提取预填字段（不落库）"""
     text = _truncate_transcript(transcript or "")
-    prompt = (
-        "请从以下会议转写内容中提取会议主题、会议议题、会议地址和参会人员信息。\n"
-        "要求：\n"
-        "1. 只返回一个 JSON 对象；\n"
-        "2. 字段为 meeting_topic、meeting_agenda、meeting_address、"
-        "speaker_names、speaker_titles；\n"
-        "3. speaker_names 和 speaker_titles 为字符串数组，按发言顺序给出；\n"
-        "4. 无法确定的信息返回空字符串或空数组。\n\n"
-        f"会议转写：\n{text}"
+    count = max(0, int(speaker_cnt or 0))
+    tmpl = await config_service.get_prompt("prompt_extract_info")
+    system_message = tmpl.get("system_prompt") or EXTRACT_INFO_SYSTEM_PROMPT
+    prompt = render_prompt_template(
+        tmpl.get("user_prompt", ""),
+        {"speaker_cnt": str(count), "transcript": text},
     )
     data = await llm_service.call_json(
         prompt=prompt,
-        system_message=EXTRACT_INFO_SYSTEM_PROMPT,
+        system_message=system_message,
         max_tokens=2000,
         temperature=0.1,
     )
@@ -186,7 +204,6 @@ async def extract_meeting_info(transcript: str, speaker_cnt: int = 0) -> dict:
         v = data.get(key)
         return "" if v is None else str(v).strip()
 
-    count = max(0, int(speaker_cnt or 0))
     return {
         "meeting_topic": _as_text("meeting_topic"),
         "meeting_agenda": _as_text("meeting_agenda"),

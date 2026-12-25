@@ -188,6 +188,12 @@ class TemplatesResponse(BaseModel):
     templates: dict
 
 
+class PromptUpdateRequest(BaseModel):
+    """更新一套系统 Prompt"""
+    system_prompt: Optional[str] = None
+    user_prompt: Optional[str] = None
+
+
 # ---------- 通用 ----------
 
 class GenericResponse(BaseModel):

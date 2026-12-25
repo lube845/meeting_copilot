@@ -2,7 +2,7 @@
 配置服务 - 从数据库读取系统配置
 """
 from typing import Optional
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from backend.core.database import AsyncSessionLocal
 from backend.core.config import settings as default_settings
 from backend.models.system_settings import SystemSettings
@@ -36,8 +36,69 @@ DEFAULT_PROMPTS = {
             "【会议转写全文】\n"
             "{transcript}\n"
         )
-    }
+    },
+    "prompt_extract_info": {
+        "system_prompt": (
+            "你是一位专业的会议助理。请根据会议转写内容提取结构化会议信息，"
+            "严格只返回 JSON 对象，不要输出 Markdown 代码块或额外解释。"
+        ),
+        "user_prompt": (
+            "请从以下会议转写内容中提取会议主题、会议议题、会议地址和参会人员信息。\n"
+            "要求：\n"
+            "1. 只返回一个 JSON 对象；\n"
+            "2. 字段为 meeting_topic、meeting_agenda、meeting_address、"
+            "speaker_names、speaker_titles；\n"
+            "3. speaker_names 和 speaker_titles 为字符串数组，按发言顺序给出；\n"
+            "4. 无法确定的信息返回空字符串或空数组；\n"
+            "5. 说话人数量为 {speaker_cnt}（若为 0 则忽略该项限制）。\n\n"
+            "会议转写：\n"
+            "{transcript}"
+        ),
+    },
 }
+
+
+# 每套 Prompt 的展示元信息：label / description / 可用占位符
+PROMPT_META = {
+    "prompt_meeting_minutes": {
+        "label": "会议纪要生成",
+        "description": "用于根据已填写的会议纪要模板与转写全文生成完整会议纪要。",
+        "placeholders": ["{filled_template}", "{speaker_map}", "{transcript}"],
+    },
+    "prompt_extract_info": {
+        "label": "AI 信息提取",
+        "description": "用于从会议转写中自动提取会议主题、议题、地址和参会人员信息。",
+        "placeholders": ["{speaker_cnt}", "{transcript}"],
+    },
+}
+
+
+def _build_prompt_item(prompt_key: str, settings_dict: dict) -> dict:
+    """根据 system_settings 值构造单套 Prompt 的对外展示项"""
+    default = DEFAULT_PROMPTS.get(
+        prompt_key, {"system_prompt": "你是一个好助手", "user_prompt": "回答用户问题"}
+    )
+    meta = PROMPT_META.get(prompt_key, {})
+    system_key = f"{prompt_key}_system"
+    user_key = f"{prompt_key}_user"
+    stored_system = settings_dict.get(system_key)
+    stored_user = settings_dict.get(user_key)
+    system_prompt = (
+        stored_system if stored_system is not None else default["system_prompt"]
+    )
+    user_prompt = stored_user if stored_user is not None else default["user_prompt"]
+    is_custom = (
+        stored_system is not None and stored_system != default["system_prompt"]
+    ) or (stored_user is not None and stored_user != default["user_prompt"])
+    return {
+        "key": prompt_key,
+        "label": meta.get("label", prompt_key),
+        "description": meta.get("description", ""),
+        "placeholders": list(meta.get("placeholders", [])),
+        "system_prompt": system_prompt or "",
+        "user_prompt": user_prompt or "",
+        "is_custom": is_custom,
+    }
 
 
 class ConfigService:
@@ -127,28 +188,70 @@ class ConfigService:
     @staticmethod
     async def get_prompt(prompt_key: str) -> dict:
         """获取Prompt模板，优先从数据库读取，没有则用默认值"""
+        default = DEFAULT_PROMPTS.get(
+            prompt_key, {"system_prompt": "你是一个好助手", "user_prompt": "回答用户问题"}
+        )
         async with AsyncSessionLocal() as session:
             system_key = prompt_key + "_system"
             user_key = prompt_key + "_user"
             result = await session.execute(
                 select(SystemSettings).where(SystemSettings.key.in_([system_key, user_key]))
             )
-            settings = {s.key: s.value for s in result.scalars().all()}
-            system_value = settings.get(system_key)
-            user_value = settings.get(user_key)
-            if system_value is not None or user_value is not None:
-                return {
-                    "system_prompt": system_value or "",
-                    "user_prompt": user_value or "",
-                }
-        default = DEFAULT_PROMPTS.get(prompt_key, {"system_prompt": "你是一个好助手", "user_prompt": "回答用户问题"})
-        return default
+            settings_dict = {s.key: s.value for s in result.scalars().all()}
+        system_value = settings_dict.get(system_key)
+        user_value = settings_dict.get(user_key)
+        return {
+            "system_prompt": (
+                system_value if system_value is not None else default["system_prompt"]
+            ),
+            "user_prompt": (
+                user_value if user_value is not None else default["user_prompt"]
+            ),
+        }
+
+    @staticmethod
+    async def list_prompts() -> list[dict]:
+        """获取所有 Prompt 的当前生效值与是否已自定义标记"""
+        keys: list[str] = []
+        for prompt_key in PROMPT_META:
+            keys.extend([f"{prompt_key}_system", f"{prompt_key}_user"])
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(SystemSettings).where(SystemSettings.key.in_(keys))
+            )
+            settings_dict = {s.key: s.value for s in result.scalars().all()}
+        return [
+            _build_prompt_item(prompt_key, settings_dict)
+            for prompt_key in PROMPT_META
+        ]
+
+    @staticmethod
+    async def get_prompt_item(prompt_key: str) -> dict:
+        """获取单套 Prompt 的展示项（当前生效值 + is_custom）"""
+        async with AsyncSessionLocal() as session:
+            keys = [f"{prompt_key}_system", f"{prompt_key}_user"]
+            result = await session.execute(
+                select(SystemSettings).where(SystemSettings.key.in_(keys))
+            )
+            settings_dict = {s.key: s.value for s in result.scalars().all()}
+        return _build_prompt_item(prompt_key, settings_dict)
+
+    @staticmethod
+    async def reset_prompt(prompt_key: str) -> None:
+        """删除某套 Prompt 的自定义配置，恢复默认值"""
+        keys = [f"{prompt_key}_system", f"{prompt_key}_user"]
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                delete(SystemSettings).where(SystemSettings.key.in_(keys))
+            )
+            await session.commit()
 
     @staticmethod
     async def get_all_prompts() -> dict:
         """获取所有Prompt配置"""
         return {
-            "prompt_meeting_minutes": await ConfigService.get_prompt("prompt_meeting_minutes"),
+            prompt_key: await ConfigService.get_prompt(prompt_key)
+            for prompt_key in DEFAULT_PROMPTS
         }
 
 

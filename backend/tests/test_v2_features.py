@@ -530,6 +530,7 @@ class AccessControlTests(unittest.TestCase):
 class ExtractInfoTests(unittest.TestCase):
     def test_service_truncates_transcript_and_normalizes_speakers(self):
         from backend.services import meeting_service
+        from backend.services import config_service as cs_mod
 
         transcript = ("H" * 6000) + ("M" * 1500) + ("T" * 2000)
         llm_result = {
@@ -540,6 +541,10 @@ class ExtractInfoTests(unittest.TestCase):
             "speaker_titles": ["CEO"],
         }
         with patch.object(
+            cs_mod.config_service,
+            "get_prompt",
+            new=AsyncMock(return_value=cs_mod.DEFAULT_PROMPTS["prompt_extract_info"]),
+        ), patch.object(
             meeting_service.llm_service,
             "call_json",
             new=AsyncMock(return_value=llm_result),
@@ -563,8 +568,13 @@ class ExtractInfoTests(unittest.TestCase):
 
     def test_service_short_transcript_and_missing_fields_padded(self):
         from backend.services import meeting_service
+        from backend.services import config_service as cs_mod
 
         with patch.object(
+            cs_mod.config_service,
+            "get_prompt",
+            new=AsyncMock(return_value=cs_mod.DEFAULT_PROMPTS["prompt_extract_info"]),
+        ), patch.object(
             meeting_service.llm_service,
             "call_json",
             new=AsyncMock(
@@ -588,6 +598,10 @@ class ExtractInfoTests(unittest.TestCase):
         self.assertIn("短转写", prompt)
 
         with patch.object(
+            cs_mod.config_service,
+            "get_prompt",
+            new=AsyncMock(return_value=cs_mod.DEFAULT_PROMPTS["prompt_extract_info"]),
+        ), patch.object(
             meeting_service.llm_service,
             "call_json",
             new=AsyncMock(
@@ -606,6 +620,7 @@ class ExtractInfoTests(unittest.TestCase):
     def test_route_returns_prefill_without_overwriting_db_and_audits(self):
         from backend.api import meeting
         from backend.services import meeting_service
+        from backend.services import config_service as cs_mod
 
         m = _meeting(
             status=None,
@@ -623,6 +638,10 @@ class ExtractInfoTests(unittest.TestCase):
         with patch.object(
             meeting, "load_visible_meeting", new=AsyncMock(return_value=m)
         ) as load, patch.object(
+            cs_mod.config_service,
+            "get_prompt",
+            new=AsyncMock(return_value=cs_mod.DEFAULT_PROMPTS["prompt_extract_info"]),
+        ), patch.object(
             meeting_service.llm_service,
             "call_json",
             new=AsyncMock(return_value=llm_result),
@@ -1692,6 +1711,324 @@ class V2RouteAndAuditTests(unittest.TestCase):
             ("POST", "/api/v1/meetings/7/minutes/history/3/restore"),
             ("POST", "/api/v1/meetings/7/shares"),
             ("DELETE", "/api/v1/meetings/7/shares/u2"),
+        ]
+
+        async def call_next(_request):
+            return JSONResponse({"success": True})
+
+        for method, path in routes:
+            request = Request(
+                {
+                    "type": "http",
+                    "method": method,
+                    "path": path,
+                    "headers": [],
+                    "query_string": b"",
+                    "server": ("testserver", 80),
+                    "scheme": "http",
+                }
+            )
+            with patch.object(am, "record_action", new=AsyncMock()) as rec:
+                resp = asyncio.run(am.audit_middleware(request, call_next))
+            self.assertEqual(resp.status_code, 200, f"{method} {path}")
+            rec.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Prompt 提示词在线配置
+# ---------------------------------------------------------------------------
+
+class _FakeSettingsSession:
+    """覆盖 config_service 对 system_settings 的读写操作"""
+
+    def __init__(self, store):
+        self.store = store
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def execute(self, stmt):
+        text = str(stmt)
+        params = stmt.compile().params
+        keys = {v for v in _flat_param_values(params) if isinstance(v, str)}
+        if text.lstrip().upper().startswith("DELETE"):
+            deleted = [k for k in list(self.store) if not keys or k in keys]
+            for k in deleted:
+                self.store.pop(k, None)
+            return _FakeResult([], scalar_value=len(deleted))
+        if keys:
+            return _FakeResult([self.store[k] for k in self.store if k in keys])
+        return _FakeResult(list(self.store.values()))
+
+    def add(self, obj):
+        self.store[obj.key] = obj
+
+    async def commit(self):
+        pass
+
+    async def refresh(self, obj):
+        pass
+
+
+class PromptRenderTests(unittest.TestCase):
+    def test_render_prompt_template_keeps_json_and_unknown_placeholders(self):
+        from backend.services import meeting_service
+
+        template = (
+            '输出 {"meeting_topic": "", "items": [{"a": 1}]}\n'
+            "转写：{transcript}\n说话人数：{speaker_cnt}\n未知：{unknown}"
+        )
+        out = meeting_service.render_prompt_template(
+            template, {"transcript": "大家好", "speaker_cnt": "2"}
+        )
+        self.assertIn('{"meeting_topic": "", "items": [{"a": 1}]}', out)
+        self.assertIn("转写：大家好", out)
+        self.assertIn("说话人数：2", out)
+        self.assertIn("未知：{unknown}", out)
+
+    def test_build_minutes_prompt_uses_safe_placeholder_rendering(self):
+        from backend.models.system_settings import SystemSettings
+        from backend.services import meeting_service
+        from backend.services import config_service as cs_mod
+
+        store = {
+            "prompt_meeting_minutes_system": SystemSettings(
+                key="prompt_meeting_minutes_system", value="自定义纪要系统"
+            ),
+            "prompt_meeting_minutes_user": SystemSettings(
+                key="prompt_meeting_minutes_user",
+                value='模板 {"meeting_topic": ""}\n{filled_template}\n{transcript}\n{unknown}',
+            ),
+        }
+        with patch.object(
+            cs_mod, "AsyncSessionLocal", new=lambda: _FakeSettingsSession(store)
+        ):
+            system_message, user_prompt = asyncio.run(
+                meeting_service.build_minutes_prompt(
+                    meeting_time="2026-01-01",
+                    meeting_topic="主题",
+                    meeting_agenda="议题",
+                    meeting_address="地址",
+                    speaker_map="说话人0 -> 张三",
+                    filled_template="# 已填模板",
+                    transcript="完整转写",
+                )
+            )
+        self.assertEqual(system_message, "自定义纪要系统")
+        self.assertIn('{"meeting_topic": ""}', user_prompt)
+        self.assertIn("# 已填模板", user_prompt)
+        self.assertIn("完整转写", user_prompt)
+        self.assertIn("{unknown}", user_prompt)
+
+
+class SettingsPromptTests(unittest.TestCase):
+    def _call(self, store, fn):
+        from backend.services import config_service as cs_mod
+
+        with patch.object(
+            cs_mod, "AsyncSessionLocal", new=lambda: _FakeSettingsSession(store)
+        ):
+            return asyncio.run(fn())
+
+    def test_get_prompts_returns_two_default_prompts(self):
+        from backend.api import settings as settings_api
+
+        res = self._call({}, settings_api.get_prompts)
+        prompts = res["prompts"]
+        self.assertEqual(
+            [p["key"] for p in prompts],
+            ["prompt_meeting_minutes", "prompt_extract_info"],
+        )
+        by_key = {p["key"]: p for p in prompts}
+        for p in prompts:
+            for field in (
+                "key",
+                "label",
+                "description",
+                "placeholders",
+                "system_prompt",
+                "user_prompt",
+                "is_custom",
+            ):
+                self.assertIn(field, p)
+            self.assertFalse(p["is_custom"])
+        extract = by_key["prompt_extract_info"]
+        self.assertTrue(extract["label"])
+        self.assertIn("{transcript}", extract["user_prompt"])
+        self.assertIn("{speaker_cnt}", extract["user_prompt"])
+        self.assertIn("{transcript}", extract["placeholders"])
+        self.assertIn("{speaker_cnt}", extract["placeholders"])
+
+    def test_put_prompt_rejects_invalid_key_with_404(self):
+        from fastapi import HTTPException
+        from backend.api import settings as settings_api
+
+        body = settings_api.PromptUpdateRequest(
+            system_prompt="sys", user_prompt="usr"
+        )
+
+        async def run():
+            return await settings_api.update_prompt(
+                prompt_key="not_exists",
+                body=body,
+                request=None,
+                user_info={"loginid": "admin", "is_admin": True},
+            )
+
+        with self.assertRaises(HTTPException) as ctx:
+            self._call({}, run)
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_put_prompt_rejects_empty_user_prompt_with_400(self):
+        from fastapi import HTTPException
+        from backend.api import settings as settings_api
+
+        body = settings_api.PromptUpdateRequest(
+            system_prompt="sys", user_prompt="   "
+        )
+
+        async def run():
+            return await settings_api.update_prompt(
+                prompt_key="prompt_extract_info",
+                body=body,
+                request=None,
+                user_info={"loginid": "admin", "is_admin": True},
+            )
+
+        with self.assertRaises(HTTPException) as ctx:
+            self._call({}, run)
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_put_prompt_saves_custom_values_and_audits(self):
+        from backend.api import settings as settings_api
+
+        store = {}
+        body = settings_api.PromptUpdateRequest(
+            system_prompt="自定义系统提示词",
+            user_prompt="自定义：{speaker_cnt} {transcript}",
+        )
+
+        async def run():
+            with patch.object(
+                settings_api, "record_action", new=AsyncMock()
+            ) as rec:
+                res = await settings_api.update_prompt(
+                    prompt_key="prompt_extract_info",
+                    body=body,
+                    request=None,
+                    user_info={"loginid": "admin", "is_admin": True},
+                )
+                return res, rec
+
+        res, rec = self._call(store, run)
+        self.assertEqual(store["prompt_extract_info_system"].value, "自定义系统提示词")
+        self.assertEqual(
+            store["prompt_extract_info_user"].value,
+            "自定义：{speaker_cnt} {transcript}",
+        )
+        self.assertTrue(res["is_custom"])
+        self.assertEqual(res["system_prompt"], "自定义系统提示词")
+        self.assertEqual(res["user_prompt"], "自定义：{speaker_cnt} {transcript}")
+        rec.assert_awaited_once()
+        self.assertEqual(rec.await_args.kwargs["action"], "settings.update_prompt")
+        self.assertEqual(rec.await_args.kwargs["target_id"], "prompt_extract_info")
+
+    def test_reset_prompt_removes_custom_rows_and_audits(self):
+        from backend.api import settings as settings_api
+        from backend.models.system_settings import SystemSettings
+
+        store = {
+            "prompt_extract_info_system": SystemSettings(
+                key="prompt_extract_info_system", value="自定义系统提示词"
+            ),
+            "prompt_extract_info_user": SystemSettings(
+                key="prompt_extract_info_user", value="自定义 {transcript}"
+            ),
+        }
+
+        async def run():
+            with patch.object(
+                settings_api, "record_action", new=AsyncMock()
+            ) as rec:
+                res = await settings_api.reset_prompt(
+                    prompt_key="prompt_extract_info",
+                    request=None,
+                    user_info={"loginid": "admin", "is_admin": True},
+                )
+                return res, rec
+
+        res, rec = self._call(store, run)
+        self.assertNotIn("prompt_extract_info_system", store)
+        self.assertNotIn("prompt_extract_info_user", store)
+        self.assertFalse(res["is_custom"])
+        self.assertEqual(res["key"], "prompt_extract_info")
+        self.assertIn("{transcript}", res["user_prompt"])
+        rec.assert_awaited_once()
+        self.assertEqual(rec.await_args.kwargs["action"], "settings.reset_prompt")
+        self.assertEqual(rec.await_args.kwargs["target_id"], "prompt_extract_info")
+
+    def test_reset_prompt_rejects_invalid_key_with_404(self):
+        from fastapi import HTTPException
+        from backend.api import settings as settings_api
+
+        async def run():
+            return await settings_api.reset_prompt(
+                prompt_key="not_exists",
+                request=None,
+                user_info={"loginid": "admin", "is_admin": True},
+            )
+
+        with self.assertRaises(HTTPException) as ctx:
+            self._call({}, run)
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_extract_meeting_info_uses_database_custom_prompt(self):
+        from backend.models.system_settings import SystemSettings
+        from backend.services import meeting_service
+        from backend.services import config_service as cs_mod
+
+        store = {
+            "prompt_extract_info_system": SystemSettings(
+                key="prompt_extract_info_system", value="数据库自定义系统提示"
+            ),
+            "prompt_extract_info_user": SystemSettings(
+                key="prompt_extract_info_user",
+                value=(
+                    '返回 {"meeting_topic": ""}；说话人数={speaker_cnt}；'
+                    "转写={transcript}；{unknown}"
+                ),
+            ),
+        }
+        with patch.object(
+            cs_mod, "AsyncSessionLocal", new=lambda: _FakeSettingsSession(store)
+        ), patch.object(
+            meeting_service.llm_service,
+            "call_json",
+            new=AsyncMock(return_value={"meeting_topic": "新主题"}),
+        ) as call_json:
+            res = asyncio.run(
+                meeting_service.extract_meeting_info("这是转写内容", speaker_cnt=3)
+            )
+
+        self.assertEqual(res["meeting_topic"], "新主题")
+        kwargs = call_json.await_args.kwargs
+        self.assertEqual(kwargs["system_message"], "数据库自定义系统提示")
+        self.assertIn('{"meeting_topic": ""}', kwargs["prompt"])
+        self.assertIn("说话人数=3", kwargs["prompt"])
+        self.assertIn("转写=这是转写内容", kwargs["prompt"])
+        self.assertIn("{unknown}", kwargs["prompt"])
+
+    def test_prompt_audit_routes_skip_middleware(self):
+        from starlette.requests import Request
+        from starlette.responses import JSONResponse
+        from backend.middleware import audit_middleware as am
+
+        routes = [
+            ("PUT", "/api/v1/settings/prompts/prompt_extract_info"),
+            ("POST", "/api/v1/settings/prompts/prompt_extract_info/reset"),
         ]
 
         async def call_next(_request):

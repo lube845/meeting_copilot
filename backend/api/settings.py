@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.services.config_service import config_service
+from backend.services.config_service import config_service, DEFAULT_PROMPTS
 from backend.services.template_service import (
     load_templates,
     get_template_keys,
@@ -39,6 +39,7 @@ from backend.schemas.meeting import (
     ASRConfigRequest,
     ASRConfigResponse,
     TemplatesResponse,
+    PromptUpdateRequest,
 )
 from backend.api.auth import get_current_user, require_admin
 
@@ -298,6 +299,68 @@ async def test_asr(body: ASRConfigRequest):
         raise HTTPException(status_code=400, detail="ASR API URL 未配置")
     await _assert_service_url(api_url, "ASR API URL")
     return await test_asr_connection(api_url, api_key)
+
+
+@router.get("/prompts")
+async def get_prompts():
+    """获取所有系统 Prompt 的当前生效值及是否自定义（登录用户可读）"""
+    return {"prompts": await config_service.list_prompts()}
+
+
+@router.put("/prompts/{prompt_key}")
+async def update_prompt(
+    prompt_key: str,
+    body: PromptUpdateRequest,
+    request: Request,
+    user_info: dict = Depends(require_admin),
+):
+    """更新指定系统 Prompt（仅管理员）"""
+    if prompt_key not in DEFAULT_PROMPTS:
+        raise HTTPException(status_code=404, detail=f"未知 Prompt: {prompt_key}")
+    user_prompt = body.user_prompt or ""
+    if not user_prompt.strip():
+        raise HTTPException(status_code=400, detail="User Prompt 不能为空")
+    system_prompt = (
+        body.system_prompt
+        if body.system_prompt is not None
+        else DEFAULT_PROMPTS[prompt_key]["system_prompt"]
+    )
+    await config_service.upsert_setting(f"{prompt_key}_system", system_prompt)
+    await config_service.upsert_setting(f"{prompt_key}_user", user_prompt)
+    item = await config_service.get_prompt_item(prompt_key)
+    await record_action(
+        actor=user_info,
+        action="settings.update_prompt",
+        target_type="prompt",
+        target_id=prompt_key,
+        request=request,
+        detail={
+            "system_prompt_length": len(system_prompt),
+            "user_prompt_length": len(user_prompt),
+        },
+    )
+    return item
+
+
+@router.post("/prompts/{prompt_key}/reset")
+async def reset_prompt(
+    prompt_key: str,
+    request: Request,
+    user_info: dict = Depends(require_admin),
+):
+    """恢复指定系统 Prompt 为默认值（仅管理员）"""
+    if prompt_key not in DEFAULT_PROMPTS:
+        raise HTTPException(status_code=404, detail=f"未知 Prompt: {prompt_key}")
+    await config_service.reset_prompt(prompt_key)
+    item = await config_service.get_prompt_item(prompt_key)
+    await record_action(
+        actor=user_info,
+        action="settings.reset_prompt",
+        target_type="prompt",
+        target_id=prompt_key,
+        request=request,
+    )
+    return item
 
 
 @router.get("/templates", response_model=TemplatesResponse)
